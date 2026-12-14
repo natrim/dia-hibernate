@@ -84,7 +84,13 @@
 
     tabId = resp.tabId;
     const { url, title } = resp.page;
-    document.title = `\u263E ${title || url}`;
+    const { titlePrefix, icon } = resp.appearance;
+    document.title = titlePrefix + (title || url);
+    if (icon) {
+      const favicon = document.querySelector('link[rel="icon"]');
+      favicon.type = 'image/svg+xml';
+      favicon.href = icon;
+    }
     document.getElementById('pageTitle').textContent = title || url;
     document.getElementById('pageUrl').textContent = url;
     document.getElementById('domainTag').textContent = new URL(url).hostname;

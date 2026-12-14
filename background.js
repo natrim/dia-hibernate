@@ -5,6 +5,14 @@ const STARTUP_DISCARD_WINDOW_MS = 5000;
 const TAB_RESPONSE_TIMEOUT_MS = 300;
 const PARKED_PAGE = chrome.runtime.getURL('parked.html');
 const POPUP_PAGE = chrome.runtime.getURL('popup.html');
+const SLEEPING_TAB_ICON =
+  'data:image/svg+xml;charset=utf-8,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+      '<path fill="#64748b" fill-opacity="0.55" d="M21.5 19.8A9.5 9.5 0 0 1 12.2 10.5a9.4 9.4 0 0 1 1.4-5A10.5 10.5 0 1 0 26.5 18.4a9.4 9.4 0 0 1-5 1.4z"/>' +
+    '</svg>'
+  );
+const markSegmenter = new Intl.Segmenter();
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -18,6 +26,8 @@ const DEFAULT_SETTINGS = {
   autoReloadParkedTabOnSwitch: true,
   safeSleepMode: false,
   dimSleepingTabs: true,
+  markSleepingTabs: true,
+  sleepingTabMark: '\u263E',
   dismissedProfileTip: false,
   protectAudibleTabs: true,
   sleepPinnedTabs: false,
@@ -45,14 +55,23 @@ function enqueue(fn) {
 
 async function getSettings() {
   const data = await chrome.storage.local.get('settings');
-  return { ...DEFAULT_SETTINGS, ...validSettings(data.settings) };
+  return readSettings(data.settings);
+}
+
+function readSettings(stored) {
+  const saved = validSettings(stored);
+  return {
+    ...DEFAULT_SETTINGS,
+    ...saved,
+    markSleepingTabs: saved.markSleepingTabs ?? saved.dimSleepingTabs ?? DEFAULT_SETTINGS.markSleepingTabs
+  };
 }
 
 function updateStoredSettings(update) {
   const write = settingsQueue.then(async () => {
     if (await storageReady === false) throw new Error('Extension storage unavailable');
     const data = await chrome.storage.local.get(['settings', 'knownExtensionIds']);
-    const current = { ...DEFAULT_SETTINGS, ...validSettings(data.settings) };
+    const current = readSettings(data.settings);
     const changes = await update(current, data.knownExtensionIds || []);
     if (changes) await chrome.storage.local.set(changes);
     return changes?.settings ?? current;
@@ -85,6 +104,14 @@ async function waitForTabResponse(response) {
   }
 }
 
+function isValidSleepingTabMark(mark) {
+  if (typeof mark !== 'string' || mark.length > 32 || /[\p{Cc}\p{Bidi_Control}]/u.test(mark)) {
+    return false;
+  }
+  const segments = markSegmenter.segment(mark.trim())[Symbol.iterator]();
+  return !segments.next().done && segments.next().done;
+}
+
 function validSettings(settings) {
   const valid = {};
   for (const [key, value] of Object.entries(settings || {})) {
@@ -93,14 +120,15 @@ function validSettings(settings) {
       (typeof DEFAULT_SETTINGS[key] === 'boolean' && typeof value === 'boolean') ||
       (key === 'timerMinutes' && Number.isInteger(value) && value >= 1 && value <= 240) ||
       (key === 'minimizeDelaySeconds' && [10, 30, 60, 300].includes(value)) ||
+      (key === 'sleepingTabMark' && isValidSleepingTabMark(value)) ||
       (key === 'whitelistedDomains' && Array.isArray(value) &&
         value.every((domain) => typeof domain === 'string')) ||
       (key === 'pausableExtensionIds' && Array.isArray(value) &&
         value.every((id) => typeof id === 'string' && /^[a-p]{32}$/.test(id)))
     ) {
-      valid[key] = key === 'pausableExtensionIds'
-        ? value.filter((id) => id !== chrome.runtime.id)
-        : value;
+      if (key === 'pausableExtensionIds') valid[key] = value.filter((id) => id !== chrome.runtime.id);
+      else if (key === 'sleepingTabMark') valid[key] = value.trim();
+      else valid[key] = value;
     }
   }
   return valid;
@@ -310,30 +338,31 @@ async function discardStartupTab(tab, settings) {
   }
 }
 
-async function applyDimmedAppearanceBeforeDiscard(tabId) {
+function sleepingTabAppearance(settings) {
+  return {
+    titlePrefix: settings.markSleepingTabs ? `${settings.sleepingTabMark} ` : '',
+    icon: settings.dimSleepingTabs ? SLEEPING_TAB_ICON : null
+  };
+}
+
+async function applySleepingAppearanceBeforeDiscard(tabId, settings) {
   try {
     const results = await waitForTabResponse(chrome.scripting.executeScript({
       target: { tabId },
-      func: () => {
+      args: [sleepingTabAppearance(settings)],
+      func: ({ titlePrefix, icon }) => {
         if (document.visibilityState === 'visible') return;
-        const PREFIX = '\u263E ';
-        if (!document.title.startsWith(PREFIX)) {
-          document.title = PREFIX + document.title;
+        if (titlePrefix && !document.title.startsWith(titlePrefix)) {
+          document.title = titlePrefix + document.title;
         }
 
-        const dimmedIcon =
-          'data:image/svg+xml;charset=utf-8,' +
-          encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
-              '<path fill="#64748b" fill-opacity="0.55" d="M21.5 19.8A9.5 9.5 0 0 1 12.2 10.5a9.4 9.4 0 0 1 1.4-5A10.5 10.5 0 1 0 26.5 18.4a9.4 9.4 0 0 1-5 1.4z"/>' +
-            '</svg>'
-          );
-
-        document.querySelectorAll('link[rel*="icon"]').forEach((el) => el.remove());
-        const link = document.createElement('link');
-        link.rel = 'icon';
-        link.href = dimmedIcon;
-        (document.head || document.documentElement).appendChild(link);
+        if (icon) {
+          document.querySelectorAll('link[rel*="icon"]').forEach((el) => el.remove());
+          const link = document.createElement('link');
+          link.rel = 'icon';
+          link.href = icon;
+          (document.head || document.documentElement).appendChild(link);
+        }
       }
     }));
     if (!results) return;
@@ -462,8 +491,8 @@ async function sleepSingleTab(tab, settings, allowParkActiveFallback, opts = {})
   if (!isTabEligibleForSleep(tab, settings)) return false;
 
   if (!tab.active) {
-    if (settings.dimSleepingTabs) {
-      await applyDimmedAppearanceBeforeDiscard(tab.id);
+    if (settings.dimSleepingTabs || settings.markSleepingTabs) {
+      await applySleepingAppearanceBeforeDiscard(tab.id, settings);
     }
     return discardTab(tab.id);
   } else {
@@ -1048,7 +1077,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     enqueue(async () => {
       const page = await getParkedPage(sender.url);
       const url = page && !parkedKey(sender.url) ? await storeParkedPage(page) : sender.url;
-      sendResponse({ page, parkedUrl: url, tabId: sender.tab.id });
+      const appearance = sleepingTabAppearance(await getSettings());
+      sendResponse({ page, parkedUrl: url, tabId: sender.tab.id, appearance });
     });
     return true;
   }
@@ -1114,6 +1144,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'SAVE_SETTINGS') {
+    if (Object.hasOwn(msg.settings || {}, 'sleepingTabMark') &&
+        !isValidSleepingTabMark(msg.settings.sleepingTabMark)) {
+      sendResponse({ ok: false, error: 'Enter one character or emoji' });
+      return false;
+    }
     saveSettings(msg.settings).then((updated) => {
       sendResponse({ ok: true, settings: updated });
       void updateBadge();
