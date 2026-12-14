@@ -250,8 +250,10 @@
       if (resp && resp.ok) {
         currentSettings = resp.settings;
         showToast(toastMessage || 'Saved');
-        refreshStatus();
+      } else {
+        showToast('Could not save settings');
       }
+      refreshStatus();
     });
   }
 

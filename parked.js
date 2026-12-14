@@ -4,6 +4,10 @@
   const resumeBtn = document.getElementById('resumeBtn');
   const resumeLabel = document.getElementById('resumeLabel');
   let wasHidden = document.visibilityState !== 'visible';
+  let hadFocus = document.hasFocus();
+  let lostFocus = false;
+  let activated = false;
+  let tabId;
   let ready = false;
   let waking = false;
 
@@ -41,12 +45,31 @@
     }
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
+  function wakeOnReturn() {
+    const focused = document.hasFocus();
+    if (hadFocus && !focused) lostFocus = true;
+    hadFocus = focused;
+    if (document.visibilityState !== 'visible') {
       wasHidden = true;
-    } else if (document.visibilityState === 'visible' && wasHidden) {
-      wakeAndMaybeNavigate(false);
+      return;
     }
+    if (!ready || waking || !(wasHidden || activated || (lostFocus && focused))) return;
+    wasHidden = false;
+    lostFocus = false;
+    activated = false;
+    wakeAndMaybeNavigate(false);
+  }
+
+  document.addEventListener('visibilitychange', wakeOnReturn);
+  window.addEventListener('focus', wakeOnReturn);
+  window.addEventListener('blur', wakeOnReturn);
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || sender.tab ||
+        msg?.type !== 'CHECK_PARKED_TAB' || msg.tabId !== tabId || msg.url !== window.location.href) return;
+    if (msg.activated === true) activated = true;
+    wakeOnReturn();
+    sendResponse(true);
   });
 
   chrome.runtime.sendMessage({ type: 'GET_PARKED_PAGE' }, (resp) => {
@@ -59,6 +82,7 @@
       history.replaceState(null, '', resp.parkedUrl);
     }
 
+    tabId = resp.tabId;
     const { url, title } = resp.page;
     document.title = `\u263E ${title || url}`;
     document.getElementById('pageTitle').textContent = title || url;
@@ -66,6 +90,6 @@
     document.getElementById('domainTag').textContent = new URL(url).hostname;
     ready = true;
     resumeBtn.disabled = false;
-    if (wasHidden && document.visibilityState === 'visible') wakeAndMaybeNavigate(false);
+    wakeOnReturn();
   });
 })();
