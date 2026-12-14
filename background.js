@@ -3,13 +3,14 @@
 const ALARM_NAME = 'dia-hibernate-tick';
 const MINIMIZE_ALARM_NAME = 'dia-hibernate-minimize';
 const PARKED_PAGE = chrome.runtime.getURL('parked.html');
+const POPUP_PAGE = chrome.runtime.getURL('popup.html');
 
 const DEFAULT_SETTINGS = {
   enabled: true,
   timerMinutes: 5,
   hibernateOnMinimize: true,
   minimizeDelaySeconds: 30,
-  pauseExtensionsInInactiveProfile: true,
+  pauseExtensionsInInactiveProfile: false,
   parkActiveTabInHiddenProfile: true,
   autoReloadParkedTabOnSwitch: true,
   safeSleepMode: false,
@@ -18,14 +19,20 @@ const DEFAULT_SETTINGS = {
   protectAudibleTabs: true,
   sleepPinnedTabs: false,
   whitelistedDomains: [],
-  excludedExtensionIds: []
+  pausableExtensionIds: []
 };
 
+const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch((err) => {
+  console.error('[DiaHibernate] Could not restrict extension storage:', err);
+  return false;
+});
 let opQueue = Promise.resolve();
 let minimizeTimerHandle = null;
 
 function enqueue(fn) {
-  opQueue = opQueue.then(fn).catch((err) => {
+  opQueue = opQueue.then(async () => {
+    if (await storageReady !== false) await fn();
+  }).catch((err) => {
     console.error('[DiaHibernate] Error:', err);
   });
   return opQueue;
@@ -33,14 +40,26 @@ function enqueue(fn) {
 
 async function getSettings() {
   const data = await chrome.storage.local.get('settings');
-  return Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+  return { ...DEFAULT_SETTINGS, ...validSettings(data.settings) };
 }
 
-async function saveSettings(partial) {
-  const current = await getSettings();
-  const next = Object.assign({}, current, partial);
-  await chrome.storage.local.set({ settings: next });
-  return next;
+function validSettings(settings) {
+  const valid = {};
+  for (const [key, value] of Object.entries(settings || {})) {
+    if (!Object.hasOwn(DEFAULT_SETTINGS, key)) continue;
+    if (
+      (typeof DEFAULT_SETTINGS[key] === 'boolean' && typeof value === 'boolean') ||
+      (key === 'timerMinutes' && Number.isInteger(value) && value >= 1 && value <= 240) ||
+      (key === 'minimizeDelaySeconds' && [10, 30, 60, 300].includes(value)) ||
+      (key === 'whitelistedDomains' && Array.isArray(value) &&
+        value.every((domain) => typeof domain === 'string')) ||
+      (key === 'pausableExtensionIds' && Array.isArray(value) &&
+        value.every((id) => typeof id === 'string' && /^[a-p]{32}$/.test(id)))
+    ) {
+      valid[key] = value;
+    }
+  }
+  return valid;
 }
 
 async function getPersistentState() {
@@ -83,20 +102,31 @@ async function saveRuntimeTimers(timers) {
 }
 
 function isParkedUrl(url) {
-  return Boolean(url && url.startsWith(PARKED_PAGE));
+  return typeof url === 'string' && url.split(/[?#]/, 1)[0] === PARKED_PAGE;
 }
 
-function isHttpUrl(url) {
-  return Boolean(url && (url.startsWith('http://') || url.startsWith('https://')));
+function isWebUrl(url) {
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
 }
 
-function isInternalOrUnsupportedUrl(url) {
-  if (!url || isParkedUrl(url)) return true;
-  return !isHttpUrl(url);
+function parkedKey(url) {
+  if (!isParkedUrl(url)) return null;
+  const id = new URL(url).searchParams.get('id');
+  return /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id) ? `parked:${id}` : null;
 }
 
-function stripSleepPrefix(title) {
-  return String(title || '').replace(/^(\u263E\s*)+/, '');
+async function getParkedPage(url) {
+  const key = parkedKey(url);
+  const params = new URL(url).searchParams;
+  const page = key
+    ? (await chrome.storage.local.get(key))[key]
+    : { url: params.get('url'), title: params.get('title') };
+  return page && isWebUrl(page.url) ? page : null;
 }
 
 function getHostname(url) {
@@ -149,12 +179,9 @@ async function checkTabDomVisibility(tabId) {
       target: { tabId },
       func: () => document.visibilityState === 'visible'
     });
-    if (results && results[0] && typeof results[0].result === 'boolean') {
-      return results[0].result ? 'visible' : 'hidden';
-    }
-    return 'unscriptable';
+    return results?.[0]?.result ?? null;
   } catch (_) {
-    return 'unscriptable';
+    return null;
   }
 }
 
@@ -167,49 +194,42 @@ async function checkTabDomVisibility(tabId) {
 async function probeProfileVisibility() {
   const windows = await chrome.windows.getAll({ populate: true });
   if (!windows || windows.length === 0) {
-    return { allMinimized: false, visibleTabIds: [], nonMinimizedWindowIds: new Set() };
+    return { allMinimized: false, allHidden: false, visibleTabIds: [] };
   }
 
   const allMinimized = windows.every((w) => w.state === 'minimized');
   if (allMinimized) {
-    return { allMinimized: true, visibleTabIds: [], nonMinimizedWindowIds: new Set() };
+    return { allMinimized: true, allHidden: true, visibleTabIds: [] };
   }
 
   const visibleTabIds = [];
-  const nonMinimizedWindowIds = new Set();
-
+  let checkedTabs = 0;
+  let unknown = false;
   for (const win of windows) {
     if (win.state === 'minimized') continue;
     nonMinimizedWindowIds.add(win.id);
 
     for (const tab of win.tabs || []) {
-      if (!tab.active || tab.discarded || isParkedUrl(tab.url)) continue;
-
-      if (isInternalOrUnsupportedUrl(tab.url)) {
-        // Internal pages (dia://newtab, dia://extensions, file:// PDFs) cannot be scripted;
-        // treat them as visible when their window is focused so we never hibernate under the user.
-        if (win.focused) {
-          visibleTabIds.push(tab.id);
-        }
-        continue;
-      }
-
-      const vis = await checkTabDomVisibility(tab.id);
-      if (vis === 'visible') {
-        visibleTabIds.push(tab.id);
-      } else if (vis === 'unscriptable' && win.focused) {
-        // Protected https:// pages (e.g. Chrome Web Store) throw on executeScript
-        visibleTabIds.push(tab.id);
-      }
+      if (!tab.active) continue;
+      checkedTabs++;
+      const visible = !tab.discarded && isWebUrl(tab.url)
+        ? await checkTabDomVisibility(tab.id)
+        : null;
+      if (visible === true) visibleTabIds.push(tab.id);
+      if (visible === null) unknown = true;
     }
   }
 
-  return { allMinimized: false, visibleTabIds, nonMinimizedWindowIds };
+  return {
+    allMinimized: false,
+    allHidden: checkedTabs > 0 && !unknown && visibleTabIds.length === 0,
+    visibleTabIds
+  };
 }
 
 function isTabEligibleForSleep(tab, settings) {
-  if (!tab || tab.discarded || tab.status === 'loading') return false;
-  if (isParkedUrl(tab.url) || isInternalOrUnsupportedUrl(tab.url)) return false;
+  if (!tab || tab.discarded) return false;
+  if (!isWebUrl(tab.url)) return false;
   if (settings.protectAudibleTabs && tab.audible) return false;
   if (!settings.sleepPinnedTabs && tab.pinned) return false;
   if (isWhitelisted(tab.url, settings.whitelistedDomains)) return false;
@@ -266,12 +286,10 @@ async function applyDimmedAppearanceBeforeDiscard(tabId) {
       func: () => {
         const PREFIX = '\u263E ';
         if (!document.title.startsWith(PREFIX)) {
-          window.__diaOrigTitle = document.title;
           document.title = PREFIX + document.title;
         }
 
-        // 0-byte dimmed crescent SVG fallback so we never make extra network requests on mobile data
-        const fallbackDimIcon =
+        const dimmedIcon =
           'data:image/svg+xml;charset=utf-8,' +
           encodeURIComponent(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
@@ -279,90 +297,11 @@ async function applyDimmedAppearanceBeforeDiscard(tabId) {
             '</svg>'
           );
 
-        const iconSelector = 'link[rel="icon"], link[rel="shortcut icon"]';
-        const existingIcons = Array.from(document.querySelectorAll(iconSelector));
-        if (!window.__diaOrigIcons) {
-          window.__diaOrigIcons = existingIcons.map((el) => ({
-            rel: el.getAttribute('rel') || 'icon',
-            href: el.getAttribute('href') || ''
-          }));
-        }
-
-        const setIcon = (href) => {
-          document.querySelectorAll(iconSelector).forEach((el) => el.remove());
-          const link = document.createElement('link');
-          link.rel = 'icon';
-          link.href = href;
-          (document.head || document.documentElement).appendChild(link);
-        };
-
-        // Never fall back to fetching /favicon.ico or apple-touch-icon over the network
-        const existingLink = existingIcons[0];
-        if (!existingLink || !existingLink.href) {
-          setIcon(fallbackDimIcon);
-          return;
-        }
-
-        const srcHref = existingLink.href;
-        const isDataUri = srcHref.startsWith('data:');
-        let isSameOrigin = false;
-        try {
-          isSameOrigin = !isDataUri && new URL(srcHref, location.href).origin === location.origin;
-        } catch (_) {
-          isSameOrigin = false;
-        }
-
-        if (!isDataUri && !isSameOrigin) {
-          setIcon(fallbackDimIcon);
-          return;
-        }
-
-        const dimBlobOrDataUrl = (urlToLoad, revokeAfter) =>
-          new Promise((resolve) => {
-            let settled = false;
-            const finish = (href) => {
-              if (settled) return;
-              settled = true;
-              if (revokeAfter) {
-                try { URL.revokeObjectURL(urlToLoad); } catch (_) {}
-              }
-              setIcon(href);
-              resolve();
-            };
-            const timer = setTimeout(() => finish(fallbackDimIcon), 180);
-            const img = new Image();
-            img.onload = () => {
-              clearTimeout(timer);
-              try {
-                const c = document.createElement('canvas');
-                c.width = 32;
-                c.height = 32;
-                const ctx = c.getContext('2d');
-                ctx.filter = 'grayscale(100%) opacity(38%)';
-                ctx.drawImage(img, 0, 0, 32, 32);
-                finish(c.toDataURL('image/png'));
-              } catch (_) {
-                finish(fallbackDimIcon);
-              }
-            };
-            img.onerror = () => {
-              clearTimeout(timer);
-              finish(fallbackDimIcon);
-            };
-            img.src = urlToLoad;
-          });
-
-        if (isDataUri) {
-          return dimBlobOrDataUrl(srcHref, false);
-        }
-
-        // Strict 0-byte cache-only fetch: never hits the network on mobile data
-        return fetch(srcHref, { cache: 'only-if-cached', mode: 'same-origin' })
-          .then((res) => (res.ok ? res.blob() : Promise.reject(new Error('not cached'))))
-          .then((blob) => dimBlobOrDataUrl(URL.createObjectURL(blob), true))
-          .catch(() => {
-            setIcon(fallbackDimIcon);
-          });
+        document.querySelectorAll('link[rel*="icon"]').forEach((el) => el.remove());
+        const link = document.createElement('link');
+        link.rel = 'icon';
+        link.href = dimmedIcon;
+        (document.head || document.documentElement).appendChild(link);
       }
     });
     // Brief yield so Chromium commits the dimmed title/icon into the tab strip before discarding
@@ -490,8 +429,32 @@ async function sleepSingleTab(tab, settings, allowParkActiveFallback, opts = {})
   if (!isTabEligibleForSleep(tab, settings)) return false;
 
   if (!tab.active) {
-    if (settings.safeSleepMode) {
-      if (!opts.forceManual && (await hasUnsavedFormInput(tab.id))) {
+    if (settings.dimSleepingTabs) {
+      await applyDimmedAppearanceBeforeDiscard(tab.id);
+    }
+    try {
+      const discarded = await chrome.tabs.discard(tab.id);
+      if (discarded && discarded.discarded) return true;
+    } catch (_) {
+      // Fall through
+    }
+  } else {
+    try {
+      const discarded = await chrome.tabs.discard(tab.id);
+      if (discarded && discarded.discarded) return true;
+    } catch (_) {
+      // Chromium rejects discarding the active tab slot of a Space's TabStripModel; park locally below.
+    }
+
+    if (allowParkActiveFallback && settings.parkActiveTabInHiddenProfile) {
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (current?.url !== tab.url || current.pendingUrl) return false;
+      const parkedUrl = await storeParkedPage({ url: tab.url, title: tab.title || tab.url });
+      try {
+        await chrome.tabs.update(tab.id, { url: parkedUrl });
+        return true;
+      } catch (_) {
+        await chrome.storage.local.remove(parkedKey(parkedUrl));
         return false;
       }
       return parkTab(tab);
@@ -529,10 +492,25 @@ async function sleepSingleTab(tab, settings, allowParkActiveFallback, opts = {})
   return false;
 }
 
-async function pauseOtherExtensions(settings) {
-  if (!settings.pauseExtensionsInInactiveProfile) return [];
-  const pState = await getPersistentState();
-  const excluded = new Set([chrome.runtime.id, ...(settings.excludedExtensionIds || [])]);
+async function storeParkedPage(page) {
+  const url = `${PARKED_PAGE}?id=${crypto.randomUUID()}`;
+  await chrome.storage.local.set({ [parkedKey(url)]: page });
+  return url;
+}
+
+async function canHibernate(reason) {
+  if (reason === 'manual-button') return true;
+  const probe = await probeProfileVisibility();
+  return reason === 'window-minimized' ? probe.allMinimized : probe.allHidden;
+}
+
+async function pauseOtherExtensions(settings, reason) {
+  const { pausedExtensionIds } = await getPersistentState();
+  const paused = new Set(pausedExtensionIds);
+  if (!settings.pauseExtensionsInInactiveProfile || settings.pausableExtensionIds.length === 0) {
+    return paused.size;
+  }
+  const allowed = new Set(settings.pausableExtensionIds);
 
   const all = await chrome.management.getAll();
   const toPause = all.filter(
@@ -540,49 +518,62 @@ async function pauseOtherExtensions(settings) {
       item.type === 'extension' &&
       item.enabled &&
       item.mayDisable !== false &&
-      !excluded.has(item.id)
+      item.id !== chrome.runtime.id &&
+      allowed.has(item.id)
   );
 
-  if (toPause.length === 0) return pState.pausedExtensionIds;
-
-  const mergedIds = Array.from(new Set([...pState.pausedExtensionIds, ...toPause.map((e) => e.id)]));
-  await chrome.storage.local.set({ pausedExtensionIds: mergedIds });
-
-  await Promise.all(
-    toPause.map((ext) =>
-      chrome.management.setEnabled(ext.id, false).catch((err) => {
-        console.warn('[DiaHibernate] Could not pause extension', ext.name, err);
-      })
-    )
-  );
-
-  return mergedIds;
+  for (const ext of toPause) {
+    if (!await canHibernate(reason)) break;
+    paused.add(ext.id);
+    await chrome.storage.local.set({ pausedExtensionIds: [...paused] });
+    try {
+      await chrome.management.setEnabled(ext.id, false);
+    } catch (err) {
+      paused.delete(ext.id);
+      await chrome.storage.local.set({ pausedExtensionIds: [...paused] });
+      console.warn('[DiaHibernate] Could not pause extension', ext.id, err);
+    }
+  }
+  return paused.size;
 }
 
 async function restorePausedExtensions() {
-  const pState = await getPersistentState();
-  const ids = pState.pausedExtensionIds;
+  const { pausedExtensionIds: ids } = await getPersistentState();
+  const remaining = [];
+  let restored = 0;
   if (ids.length > 0) {
-    await Promise.all(
-      ids.map((id) =>
-        chrome.management.setEnabled(id, true).catch((err) => {
-          console.warn('[DiaHibernate] Could not re-enable extension', id, err);
-        })
-      )
-    );
+    const installed = new Map((await chrome.management.getAll()).map((ext) => [ext.id, ext]));
+    for (const id of new Set(ids)) {
+      const ext = installed.get(id);
+      if (!ext || ext.enabled) continue;
+      try {
+        await chrome.management.setEnabled(id, true);
+        restored++;
+      } catch (err) {
+        remaining.push(id);
+        console.warn('[DiaHibernate] Could not re-enable extension', id, err);
+      }
+    }
   }
   await chrome.storage.local.set({
     isProfileHibernated: false,
-    pausedExtensionIds: [],
+    pausedExtensionIds: remaining,
     hibernatedAt: null,
     lastHibernateReason: null
   });
-  return ids.length;
+  return { restoredExtensions: restored, pendingExtensions: remaining.length };
 }
 
 async function hibernateWholeProfile(reason) {
   const settings = await getSettings();
-  const isManual = reason === 'manual-button';
+  if (!await canHibernate(reason)) {
+    return { sleptCount: 0, pausedExtensionsCount: 0 };
+  }
+  const pausedExtensionsCount = await pauseOtherExtensions(settings, reason);
+  if (!await canHibernate(reason)) {
+    const restored = await restorePausedExtensions();
+    return { sleptCount: 0, pausedExtensionsCount: restored.pendingExtensions };
+  }
   const tabs = await chrome.tabs.query({});
   let sleptCount = 0;
 
@@ -591,7 +582,6 @@ async function hibernateWholeProfile(reason) {
     if (ok) sleptCount++;
   }
 
-  const pausedIds = await pauseOtherExtensions(settings);
   await chrome.storage.local.set({
     isProfileHibernated: true,
     hibernatedAt: Date.now(),
@@ -606,7 +596,7 @@ async function hibernateWholeProfile(reason) {
 
   clearMinimizeSchedule();
   await updateBadge();
-  return { sleptCount, pausedExtensionsCount: pausedIds.length };
+  return { sleptCount, pausedExtensionsCount };
 }
 
 async function sleepInactiveTabsNow(includeActive) {
@@ -638,13 +628,13 @@ async function wakeProfile(activeTabId) {
   await saveRuntimeTimers(timers);
 
   const pState = await getPersistentState();
-  let restoredCount = 0;
+  let restoration = { restoredExtensions: 0, pendingExtensions: 0 };
   if (pState.isProfileHibernated || pState.pausedExtensionIds.length > 0) {
-    restoredCount = await restorePausedExtensions();
+    restoration = await restorePausedExtensions();
   }
 
   await updateBadge();
-  return restoredCount;
+  return restoration;
 }
 
 async function wakeActiveParkedTabsInFocusedWindow() {
@@ -791,6 +781,13 @@ async function runPeriodicCheck() {
     return;
   }
 
+  if (!probe.allHidden) {
+    timers.profileLastVisibleAt = now;
+    await saveRuntimeTimers(timers);
+    await updateBadge();
+    return;
+  }
+
   // 3. Profile Space is hidden (user switched to another Space via Alt+1/2/3 or window covered/minimized)
   const allTabs = await chrome.tabs.query({});
   const liveIds = new Set(allTabs.map((t) => String(t.id)));
@@ -822,10 +819,7 @@ function ensureAlarm() {
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
   enqueue(async () => {
-    const data = await chrome.storage.local.get('settings');
-    if (!data.settings) {
-      await chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
-    }
+    await chrome.storage.local.set({ settings: await getSettings() });
     await updateBadge();
   });
 });
@@ -833,6 +827,10 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   enqueue(async () => {
+    const state = await getPersistentState();
+    if (state.isProfileHibernated || state.pausedExtensionIds.length > 0) {
+      await restorePausedExtensions();
+    }
     await updateBadge();
   });
 });
@@ -934,6 +932,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   enqueue(async () => {
+    await chrome.storage.session.remove(`resuming:${tabId}`);
     const timers = await getRuntimeTimers();
     delete timers.tabLastSeen[String(tabId)];
     delete timers.sleptTabRecovery[String(tabId)];
@@ -942,96 +941,71 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   });
 });
 
-if (chrome.management && chrome.management.onEnabled) {
-  chrome.management.onEnabled.addListener((info) => {
-    if (!info || !info.id) return;
-    enqueue(async () => {
-      const pState = await getPersistentState();
-      if (pState.pausedExtensionIds.includes(info.id)) {
-        const remaining = pState.pausedExtensionIds.filter((id) => id !== info.id);
-        await chrome.storage.local.set({ pausedExtensionIds: remaining });
-      }
-    });
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (!change.url || isParkedUrl(change.url)) return;
+  enqueue(async () => {
+    const resumeKey = `resuming:${tabId}`;
+    const data = await chrome.storage.session.get(resumeKey);
+    if (data[resumeKey]) {
+      await chrome.storage.local.remove(data[resumeKey]);
+      await chrome.storage.session.remove(resumeKey);
+    }
   });
-}
+});
 
-if (chrome.management && chrome.management.onUninstalled) {
-  chrome.management.onUninstalled.addListener((id) => {
-    if (!id) return;
-    enqueue(async () => {
-      const pState = await getPersistentState();
-      if (pState.pausedExtensionIds.includes(id)) {
-        const remaining = pState.pausedExtensionIds.filter((x) => x !== id);
-        await chrome.storage.local.set({ pausedExtensionIds: remaining });
-      }
-    });
-  });
-}
-
-chrome.windows.onFocusChanged.addListener((windowId) => {
-  const NONE = chrome.windows && typeof chrome.windows.WINDOW_ID_NONE === 'number'
-    ? chrome.windows.WINDOW_ID_NONE
-    : -1;
-
-  if (windowId === NONE) {
-    // Lightweight check when Alt+Tabbing away: only run full check if windows were minimized
-    enqueue(async () => {
-      const settings = await getSettings();
-      if (!settings.enabled || !settings.hibernateOnMinimize) return;
-      const windows = await chrome.windows.getAll({});
-      if (windows && windows.length > 0 && windows.every((w) => w.state === 'minimized')) {
-        await runPeriodicCheck();
-      }
-    });
-    return;
-  }
-
+chrome.windows.onFocusChanged.addListener(() => {
   enqueue(runPeriodicCheck);
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || typeof msg.type !== 'string') return false;
+  if (sender.id !== chrome.runtime.id || !msg || typeof msg.type !== 'string') return false;
+  const popup = sender.url === POPUP_PAGE && !sender.tab;
+  const topFrame = sender.frameId === 0 && Number.isInteger(sender.tab?.id);
+  const parked = topFrame && isParkedUrl(sender.url);
 
   if (msg.type === 'TAB_VISIBLE') {
-    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (!topFrame || !isWebUrl(sender.url)) return false;
     enqueue(async () => {
-      await wakeProfile(tabId);
-      const settings = await getSettings();
-      sendResponse({ ok: true, autoReloadParkedTabOnSwitch: settings.autoReloadParkedTabOnSwitch });
+      const tab = await chrome.tabs.get(sender.tab.id);
+      if (tab.active && tab.url === sender.url && await checkTabDomVisibility(tab.id) === true) {
+        await wakeProfile(tab.id);
+      }
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (msg.type === 'GET_PARKED_PAGE') {
+    if (!parked) return false;
+    enqueue(async () => {
+      const page = await getParkedPage(sender.url);
+      const url = page && !parkedKey(sender.url) ? await storeParkedPage(page) : sender.url;
+      sendResponse({ page, parkedUrl: url });
     });
     return true;
   }
 
   if (msg.type === 'WAKE_PROFILE') {
-    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (!popup && !parked) return false;
     enqueue(async () => {
-      const restored = await wakeProfile(tabId);
+      const restoration = await wakeProfile(sender.tab?.id);
       const settings = await getSettings();
-      const autoReload = settings.autoReloadParkedTabOnSwitch !== false;
-      const rawUrl = typeof msg.targetUrl === 'string' ? msg.targetUrl : '';
-      let navigated = false;
-
-      if ((msg.forceNavigate || autoReload) && isHttpUrl(rawUrl) && tabId) {
-        try {
-          await chrome.tabs.update(tabId, { url: rawUrl });
-          navigated = true;
-        } catch (_) {
-          navigated = false;
+      let url;
+      if (parked && restoration.pendingExtensions === 0 &&
+          (msg.openPage === true || settings.autoReloadParkedTabOnSwitch)) {
+        const page = await getParkedPage(sender.url);
+        const key = parkedKey(sender.url);
+        if (page && key) {
+          await chrome.storage.session.set({ [`resuming:${sender.tab.id}`]: key });
         }
-      } else if (!tabId && (msg.forceNavigate || autoReload)) {
-        // Triggered from the extension popup's "Wake profile & extensions" button
-        await wakeActiveParkedTabsInFocusedWindow();
+        url = page?.url;
       }
-
-      sendResponse({
-        ok: true,
-        restoredExtensions: restored,
-        autoReloadParkedTabOnSwitch: settings.autoReloadParkedTabOnSwitch,
-        navigated
-      });
+      sendResponse({ ok: true, ...restoration, url });
     });
     return true;
   }
+
+  if (!popup) return false;
 
   if (msg.type === 'GET_STATUS') {
     enqueue(async () => {
@@ -1040,6 +1014,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const timers = await getRuntimeTimers();
       const tabs = await chrome.tabs.query({});
       const allExts = await chrome.management.getAll();
+      const activeUrl = tabs.find((tab) => tab.id === msg.activeTabId)?.url;
+      const activePage = isParkedUrl(activeUrl) ? await getParkedPage(activeUrl) : null;
       const sleepingTabs = tabs.filter((t) => t.discarded || isParkedUrl(t.url)).length;
       const otherExts = allExts
         .filter((e) => e.type === 'extension' && e.id !== chrome.runtime.id)
@@ -1048,6 +1024,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({
         ok: true,
         settings,
+        activeHost: getHostname(activePage?.url || activeUrl),
         state: {
           isProfileHibernated: pState.isProfileHibernated,
           pausedExtensionIds: pState.pausedExtensionIds,
@@ -1066,47 +1043,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'SAVE_SETTINGS') {
     enqueue(async () => {
-      const partial = msg.settings || {};
-      const updated = await saveSettings(partial);
-      const pState = await getPersistentState();
-
-      // If master toggle or extension-pausing is turned OFF while profile is asleep, restore paused extensions immediately
-      if (
-        (partial.enabled === false || partial.pauseExtensionsInInactiveProfile === false) &&
-        (pState.isProfileHibernated || pState.pausedExtensionIds.length > 0)
-      ) {
-        await restorePausedExtensions();
-      } else if (Array.isArray(partial.excludedExtensionIds) && pState.pausedExtensionIds.length > 0) {
-        // If user marked an extension "kept always awake" while asleep, re-enable it immediately
-        const excludedSet = new Set(updated.excludedExtensionIds || []);
-        const toWakeNow = pState.pausedExtensionIds.filter((id) => excludedSet.has(id));
-        if (toWakeNow.length > 0) {
-          await Promise.all(
-            toWakeNow.map((id) =>
-              chrome.management.setEnabled(id, true).catch((err) => {
-                console.warn('[DiaHibernate] Could not re-enable excluded extension', id, err);
-              })
-            )
-          );
-          const remaining = pState.pausedExtensionIds.filter((id) => !excludedSet.has(id));
-          await chrome.storage.local.set({ pausedExtensionIds: remaining });
-        }
-      }
-
-      // If user just whitelisted a domain while sitting on its parked card, wake that tab immediately
-      if (Array.isArray(partial.whitelistedDomains)) {
-        const tabs = await chrome.tabs.query({ active: true });
-        for (const tab of tabs || []) {
-          if (!isParkedUrl(tab.url)) continue;
-          try {
-            const orig = new URL(tab.url).searchParams.get('url') || '';
-            if (isHttpUrl(orig) && isWhitelisted(orig, updated.whitelistedDomains)) {
-              await chrome.tabs.update(tab.id, { url: orig });
-            }
-          } catch (_) {}
-        }
-      }
-
+      const updated = { ...await getSettings(), ...validSettings(msg.settings) };
+      await chrome.storage.local.set({ settings: updated });
       await updateBadge();
       sendResponse({ ok: true, settings: updated });
     });

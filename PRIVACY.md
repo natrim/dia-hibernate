@@ -7,14 +7,14 @@
 ## Data Collection
 - **We do not collect, transmit, sell, or share any personal data.**
 - **Zero analytics, zero telemetry, zero tracking, and zero external network requests.**
-- All settings (sleep timer, minimize trigger, domain whitelist, extension exclusions, and paused extension IDs) are stored locally in your browser via `chrome.storage.local` and `chrome.storage.session` and never leave your device.
+- Settings, selected and paused extension IDs, and parked tab URLs and titles are stored locally via `chrome.storage.local` and `chrome.storage.session`. Parked tab addresses use an opaque identifier so the original address can be restored across browser restarts.
 
 ## Permissions Used & Why
 - **`tabs`**: Reads tab URLs/titles/audible/pinned/discarded states locally to put inactive tabs to sleep (`chrome.tabs.discard`) and park hidden Spaces' active tabs without closing them.
-- **`storage`**: Saves your timer, preferences, whitelisted domains, and the exact list of paused extensions locally so extensions are always restored reliably.
+- **`storage`**: Saves preferences, parked tab details, and the IDs of paused extensions locally so pending restorations can be retried.
 - **`alarms`**: Runs a lightweight periodic timer in the Manifest V3 service worker to check idle tab durations.
-- **`management`**: Temporarily pauses other extensions inside hidden background profiles (when enabled by you) and re-enables them automatically when you switch back.
-- **`scripting` & `<all_urls>`**: Checks actual `document.visibilityState` to detect which single-window Dia Space (`Alt+1`/`2`/`3`) is visible, and optionally dims sleeping tab icons/titles locally using an offscreen canvas with zero network requests.
+- **`management`**: Temporarily pauses only extensions you select when extension pausing is enabled, and restores them when you return.
+- **`scripting` & `<all_urls>`**: Checks actual `document.visibilityState` to detect which single-window Dia Space (`Alt+1`/`2`/`3`) is visible, and optionally marks sleeping tab icons and titles locally without fetching icons.
 
 ## Contact
 If you have questions or want to inspect the source code, visit the public repository:  

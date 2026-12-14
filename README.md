@@ -15,7 +15,7 @@ In **Dia Browser**, multiple profiles run as **Spaces inside a single browser wi
 2. **Extensions never sleep** in hidden profiles (15–20 extensions across 3 profiles easily burn 450–650 MB of RAM and poll the network in the background).
 3. Each hidden Space keeps its **last-selected active tab** (`tab.active = true`) alive, and Chromium's built-in Memory Saver skips tabs with active WebSockets, feeds, or media hooks.
 
-**Dia Hibernate** detects actual Space visibility (`document.visibilityState`), puts idle tabs to sleep, dims sleeping tab icons (`☾`), parks hidden Spaces' active tabs on a zero-byte offline card, and **pauses background extensions in hidden profiles** — waking everything back up in ~50 ms the instant you press `Alt+1` / `Alt+2` / `Alt+3`.
+**Dia Hibernate** detects Space visibility (`document.visibilityState`), puts idle tabs to sleep, marks sleeping tabs (`☾`), and parks hidden Spaces' active tabs on an offline card. It can also pause extensions you select in hidden profiles and restore them when you return.
 
 ---
 
@@ -37,11 +37,11 @@ In **Dia Browser**, multiple profiles run as **Spaces inside a single browser wi
 ## Features at a Glance
 
 - **5-Minute Default Sleep Timer** (`1m` · `5m` · `10m` · `15m` · `30m` presets or any custom `1–240` min value per profile).
-- **Arc-Style Visual Dimming (`☾`):** Grays out and dims sleeping tab favicons + prefixes titles with `☾` using **0 extra bytes of network traffic**, restoring full color automatically when clicked.
-- **Full Background Profile Hibernation:** Pauses other extensions and sleeps the active tab in hidden `Alt+1/2/3` Spaces; automatically restores extensions *before* reloading your page when you return.
+- **Visual Dimming (`☾`):** Replaces sleeping tab favicons with a dimmed crescent and prefixes titles with `☾` without fetching icons.
+- **Full Background Profile Hibernation:** Sleeps the active tab in hidden `Alt+1/2/3` Spaces. Extension pausing is off by default. Choose which extensions can pause in **Profile & tab rules**. If an extension fails to resume, the parked tab keeps its wake button available so you can retry before reopening the page.
 - **Sleep When Minimized:** Optional trigger (`10s` / `30s` / `1m` / `5m` delay) when minimizing the browser. Restoring from the taskbar wakes **only** your visible profile while other profiles stay asleep.
 - **Extra Hotspot Data-Saver Mode:** Turn off *Reload automatically on return* under **Profile & tab rules** so switching Spaces won't reload heavy pages until you press `Enter` or click **Wake & open page**.
-- **Smart Protections:** Never closes tabs, protects tabs playing audio/calls by default, and includes a 1-click **Keep this site awake** button + per-extension exclusions.
+- **Smart Protections:** Never closes tabs, protects tabs playing audio/calls by default, and includes a 1-click **Keep this site awake** button.
 
 ---
 

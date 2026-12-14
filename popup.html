@@ -510,6 +510,35 @@
       color: var(--text-muted);
       margin: 9px 0 5px;
     }
+    .ext-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+    .ext-actions {
+      display: flex;
+      gap: 4px;
+    }
+    .ext-actions button {
+      border: 0;
+      border-radius: 4px;
+      background: none;
+      color: var(--text-secondary);
+      font: inherit;
+      padding: 4px;
+      cursor: pointer;
+    }
+    .ext-actions button:enabled:hover {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+    }
+    .ext-actions button:disabled {
+      color: var(--text-muted);
+      opacity: 0.6;
+      cursor: default;
+    }
     .chip-list {
       display: flex;
       flex-wrap: wrap;
@@ -684,8 +713,8 @@
     <div class="drawer-body">
       <div class="setting-row">
         <div class="setting-text">
-          <label for="pauseExtsToggle" class="setting-label">Pause extensions in hidden profiles</label>
-          <span class="setting-hint">Re-enables automatically when you switch back</span>
+          <label for="pauseExtsToggle" class="setting-label">Pause selected extensions in hidden profiles</label>
+          <span class="setting-hint">Choose which extensions can pause below</span>
         </div>
         <label class="switch">
           <input id="pauseExtsToggle" type="checkbox" />
@@ -760,8 +789,14 @@
       <div class="sub-heading">Sites kept always awake</div>
       <div id="domainChipList" class="chip-list"></div>
 
-      <div class="sub-heading">Extensions kept always awake</div>
-      <div id="extExcludeList" class="ext-scroll"></div>
+      <div class="sub-heading ext-heading">
+        <span>Extensions allowed to pause</span>
+        <div class="ext-actions">
+          <button id="selectAllExtensionsBtn" type="button" aria-controls="pausableExtensionList" disabled>Select all</button>
+          <button id="clearExtensionsBtn" type="button" aria-controls="pausableExtensionList" disabled>Unselect all</button>
+        </div>
+      </div>
+      <div id="pausableExtensionList" class="ext-scroll"></div>
     </div>
   </details>
 

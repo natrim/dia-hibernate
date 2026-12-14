@@ -1,7 +1,7 @@
 'use strict';
 
-function notifyIfVisible() {
-  if (document.visibilityState === 'visible') {
+function notifyIfVisible(event) {
+  if (event.isTrusted && document.visibilityState === 'visible') {
     try {
       chrome.runtime.sendMessage({ type: 'TAB_VISIBLE' }, () => {
         void chrome.runtime.lastError;
