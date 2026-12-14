@@ -1,13 +1,14 @@
 'use strict';
 
 const ALARM_NAME = 'dia-hibernate-tick';
-const MINIMIZE_ALARM_NAME = 'dia-hibernate-minimize';
+const STARTUP_DISCARD_WINDOW_MS = 5000;
 const PARKED_PAGE = chrome.runtime.getURL('parked.html');
 const POPUP_PAGE = chrome.runtime.getURL('popup.html');
 
 const DEFAULT_SETTINGS = {
   enabled: true,
   timerMinutes: 5,
+  discardTabsOnStartup: false,
   hibernateOnMinimize: true,
   minimizeDelaySeconds: 30,
   pauseExtensionsInInactiveProfile: false,
@@ -27,7 +28,8 @@ const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED
   return false;
 });
 let opQueue = Promise.resolve();
-let minimizeTimerHandle = null;
+let startupDiscardUntil = 0;
+const startupTabsAwaitingUrl = new Set();
 
 function enqueue(fn) {
   opQueue = opQueue.then(async () => {
@@ -227,55 +229,34 @@ async function probeProfileVisibility() {
   };
 }
 
-function isTabEligibleForSleep(tab, settings) {
+function isTabEligibleForSleep(tab, settings, url = tab?.url) {
   if (!tab || tab.discarded) return false;
-  if (!isWebUrl(tab.url)) return false;
+  if (!isWebUrl(url)) return false;
   if (settings.protectAudibleTabs && tab.audible) return false;
   if (!settings.sleepPinnedTabs && tab.pinned) return false;
-  if (isWhitelisted(tab.url, settings.whitelistedDomains)) return false;
+  if (isWhitelisted(url, settings.whitelistedDomains)) return false;
   return true;
 }
 
-/**
- * Checks whether a tab has unsaved user-typed content in a <textarea>, modified text <input>,
- * or editable [contenteditable] region so automatic parking never destroys in-progress writing.
- */
-async function hasUnsavedFormInput(tabId) {
+async function discardTab(tabId) {
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        const active = document.activeElement;
-        if (active) {
-          if (active.isContentEditable && (active.innerText || '').trim().length > 0) {
-            return true;
-          }
-          if (active.tagName === 'TEXTAREA' && active.value.trim().length > 0 && active.value !== active.defaultValue) {
-            return true;
-          }
-        }
-
-        const textareas = document.querySelectorAll('textarea');
-        for (const ta of textareas) {
-          if (ta.value && ta.value.trim().length > 0 && ta.value !== ta.defaultValue) {
-            return true;
-          }
-        }
-
-        const inputs = document.querySelectorAll('form input[type="text"], form input[type="email"], form input[type="url"], form input:not([type])');
-        for (const inp of inputs) {
-          if (inp.value && inp.value.trim().length > 0 && inp.value !== inp.defaultValue) {
-            return true;
-          }
-        }
-
-        if (document.designMode === 'on') return true;
-        return false;
-      }
-    });
-    return Boolean(results && results[0] && results[0].result === true);
+    return (await chrome.tabs.discard(tabId))?.discarded === true;
   } catch (_) {
     return false;
+  }
+}
+
+async function discardStartupTab(tab, settings) {
+  if (!settings.enabled || !settings.discardTabsOnStartup) return;
+  if (!Number.isInteger(tab.id) || tab.active || tab.discarded) return;
+
+  const url = tab.pendingUrl || tab.url;
+  if (!url) {
+    startupTabsAwaitingUrl.add(tab.id);
+    return;
+  }
+  if (!isParkedUrl(tab.url) && isTabEligibleForSleep(tab, settings, url)) {
+    await discardTab(tab.id);
   }
 }
 
@@ -432,19 +413,9 @@ async function sleepSingleTab(tab, settings, allowParkActiveFallback, opts = {})
     if (settings.dimSleepingTabs) {
       await applyDimmedAppearanceBeforeDiscard(tab.id);
     }
-    try {
-      const discarded = await chrome.tabs.discard(tab.id);
-      if (discarded && discarded.discarded) return true;
-    } catch (_) {
-      // Fall through
-    }
+    return discardTab(tab.id);
   } else {
-    try {
-      const discarded = await chrome.tabs.discard(tab.id);
-      if (discarded && discarded.discarded) return true;
-    } catch (_) {
-      // Chromium rejects discarding the active tab slot of a Space's TabStripModel; park locally below.
-    }
+    if (await discardTab(tab.id)) return true;
 
     if (allowParkActiveFallback && settings.parkActiveTabInHiddenProfile) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
@@ -827,6 +798,13 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   enqueue(async () => {
+    const settings = await getSettings();
+    if (settings.enabled && settings.discardTabsOnStartup) {
+      startupDiscardUntil = Date.now() + STARTUP_DISCARD_WINDOW_MS;
+      setTimeout(() => startupTabsAwaitingUrl.clear(), STARTUP_DISCARD_WINDOW_MS);
+      const tabs = await chrome.tabs.query({ active: false });
+      await Promise.all(tabs.map((tab) => discardStartupTab(tab, settings)));
+    }
     const state = await getPersistentState();
     if (state.isProfileHibernated || state.pausedExtensionIds.length > 0) {
       await restorePausedExtensions();
@@ -845,13 +823,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
   enqueue(async () => {
-    const timers = await getRuntimeTimers();
-    const key = String(activeInfo.tabId);
-    if (timers.sleptTabRecovery[key]) {
-      timers.sleptTabRecovery[key].wokenAt = Date.now();
-      timers.sleptTabRecovery[key].retried = false;
-      await saveRuntimeTimers(timers);
-    }
+    startupTabsAwaitingUrl.delete(activeInfo.tabId);
     await wakeProfile(activeInfo.tabId);
   });
 });
@@ -907,6 +879,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onCreated.addListener((tab) => {
   enqueue(async () => {
+    if (Date.now() < startupDiscardUntil && !tab.active && tab.openerTabId === undefined) {
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (current && current.openerTabId === undefined) {
+        await discardStartupTab(current, await getSettings());
+      }
+    }
     const timers = await getRuntimeTimers();
     timers.tabLastSeen[String(tab.id)] = Date.now();
     await saveRuntimeTimers(timers);
@@ -932,6 +910,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   enqueue(async () => {
+    startupTabsAwaitingUrl.delete(tabId);
     await chrome.storage.session.remove(`resuming:${tabId}`);
     const timers = await getRuntimeTimers();
     delete timers.tabLastSeen[String(tabId)];
@@ -942,6 +921,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if ((change.url || change.status === 'loading') && Date.now() < startupDiscardUntil) {
+    enqueue(async () => {
+      if (Date.now() >= startupDiscardUntil || !startupTabsAwaitingUrl.delete(tabId)) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab) {
+        await discardStartupTab(tab, await getSettings());
+        await updateBadge();
+      }
+    });
+  }
   if (!change.url || isParkedUrl(change.url)) return;
   enqueue(async () => {
     const resumeKey = `resuming:${tabId}`;

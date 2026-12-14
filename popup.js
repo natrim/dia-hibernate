@@ -21,6 +21,7 @@
   const enabledToggle = document.getElementById('enabledToggle');
   const timerInput = document.getElementById('timerInput');
   const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
+  const discardOnStartupToggle = document.getElementById('discardOnStartupToggle');
   const minimizeToggle = document.getElementById('minimizeToggle');
   const minimizeExtraRow = document.getElementById('minimizeExtraRow');
   const minimizeDelaySelect = document.getElementById('minimizeDelaySelect');
@@ -216,6 +217,7 @@
     timerInput.value = String(settings.timerMinutes || 5);
     highlightPresets(settings.timerMinutes || 5);
 
+    discardOnStartupToggle.checked = Boolean(settings.discardTabsOnStartup);
     minimizeToggle.checked = Boolean(settings.hibernateOnMinimize);
     minimizeExtraRow.classList.toggle('dimmed', !settings.hibernateOnMinimize);
     minimizeDelaySelect.value = String(settings.minimizeDelaySeconds || 30);
@@ -260,6 +262,7 @@
       settings: {
         enabled: true,
         timerMinutes: 5,
+        discardTabsOnStartup: false,
         hibernateOnMinimize: true,
         minimizeDelaySeconds: 30,
         pauseExtensionsInInactiveProfile: false,
@@ -316,6 +319,10 @@
       updateSettings({ timerMinutes: val }, `Sleep timer set to ${val}m`);
     });
   });
+
+  discardOnStartupToggle.addEventListener('change', () =>
+    updateSettings({ discardTabsOnStartup: discardOnStartupToggle.checked })
+  );
 
   minimizeToggle.addEventListener('change', () => {
     minimizeExtraRow.classList.toggle('dimmed', !minimizeToggle.checked);
