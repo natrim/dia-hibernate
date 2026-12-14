@@ -13,6 +13,7 @@ const DEFAULT_SETTINGS = {
   hibernateOnMinimize: true,
   minimizeDelaySeconds: 30,
   pauseExtensionsInInactiveProfile: false,
+  autoAddNewExtensions: false,
   parkActiveTabInHiddenProfile: true,
   autoReloadParkedTabOnSwitch: true,
   safeSleepMode: false,
@@ -47,15 +48,27 @@ async function getSettings() {
   return { ...DEFAULT_SETTINGS, ...validSettings(data.settings) };
 }
 
-function saveSettings(partial) {
+function updateStoredSettings(update) {
   const write = settingsQueue.then(async () => {
     if (await storageReady === false) throw new Error('Extension storage unavailable');
-    const updated = { ...await getSettings(), ...validSettings(partial) };
-    await chrome.storage.local.set({ settings: updated });
-    return updated;
+    const data = await chrome.storage.local.get(['settings', 'knownExtensionIds']);
+    const current = { ...DEFAULT_SETTINGS, ...validSettings(data.settings) };
+    const changes = await update(current, data.knownExtensionIds || []);
+    if (changes) await chrome.storage.local.set(changes);
+    return changes?.settings ?? current;
   });
   settingsQueue = write.catch(() => {});
   return write;
+}
+
+function saveSettings(partial) {
+  return updateStoredSettings(async (current) => {
+    const settings = { ...current, ...validSettings(partial) };
+    if (settings.autoAddNewExtensions === current.autoAddNewExtensions) return { settings };
+    const installed = settings.autoAddNewExtensions ? await chrome.management.getAll() : [];
+    const knownExtensionIds = installed.filter(isOtherExtension).map((ext) => ext.id);
+    return { settings, knownExtensionIds };
+  });
 }
 
 async function waitForTabResponse(response) {
@@ -514,6 +527,10 @@ async function canHibernate(reason) {
   return reason === 'window-minimized' ? probe.allMinimized : probe.allHidden;
 }
 
+function isOtherExtension(ext) {
+  return ext.type === 'extension' && ext.id !== chrome.runtime.id;
+}
+
 async function pauseOtherExtensions(settings, reason) {
   const { pausedExtensionIds } = await getPersistentState();
   const paused = new Set(pausedExtensionIds);
@@ -525,10 +542,9 @@ async function pauseOtherExtensions(settings, reason) {
   const all = await chrome.management.getAll();
   const toPause = all.filter(
     (item) =>
-      item.type === 'extension' &&
+      isOtherExtension(item) &&
       item.enabled &&
       item.mayDisable !== false &&
-      item.id !== chrome.runtime.id &&
       allowed.has(item.id)
   );
 
@@ -833,6 +849,29 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+chrome.management.onInstalled.addListener((ext) => {
+  if (!isOtherExtension(ext)) return;
+  updateStoredSettings((settings, knownIds) => {
+    if (!settings.autoAddNewExtensions || knownIds.includes(ext.id)) return;
+    const knownExtensionIds = [...knownIds, ext.id];
+    if (ext.mayDisable === false || settings.pausableExtensionIds.includes(ext.id)) {
+      return { knownExtensionIds };
+    }
+    return {
+      knownExtensionIds,
+      settings: { ...settings, pausableExtensionIds: [...settings.pausableExtensionIds, ext.id] }
+    };
+  }).catch((err) => console.error('[DiaHibernate] Could not update extension rules:', err));
+});
+
+chrome.management.onUninstalled.addListener((id) => {
+  updateStoredSettings((settings, knownIds) => {
+    if (settings.autoAddNewExtensions && knownIds.includes(id)) {
+      return { knownExtensionIds: knownIds.filter((knownId) => knownId !== id) };
+    }
+  }).catch((err) => console.error('[DiaHibernate] Could not update extension rules:', err));
+});
+
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   enqueue(async () => {
@@ -1048,7 +1087,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const activePage = isParkedUrl(activeUrl) ? await getParkedPage(activeUrl) : null;
       const sleepingTabs = tabs.filter((t) => t.discarded || isParkedUrl(t.url)).length;
       const otherExts = allExts
-        .filter((e) => e.type === 'extension' && e.id !== chrome.runtime.id)
+        .filter(isOtherExtension)
         .map((e) => ({ id: e.id, name: e.name, enabled: e.enabled, mayDisable: e.mayDisable !== false }));
 
       sendResponse({

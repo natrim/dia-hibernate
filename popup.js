@@ -27,6 +27,7 @@
   const minimizeDelaySelect = document.getElementById('minimizeDelaySelect');
 
   const pauseExtsToggle = document.getElementById('pauseExtsToggle');
+  const autoAddNewExtensionsCheckbox = document.getElementById('autoAddNewExtensionsCheckbox');
   const parkActiveToggle = document.getElementById('parkActiveToggle');
   const autoReloadToggle = document.getElementById('autoReloadToggle');
   const safeSleepToggle = document.getElementById('safeSleepToggle');
@@ -223,6 +224,7 @@
     minimizeDelaySelect.value = String(settings.minimizeDelaySeconds || 30);
 
     pauseExtsToggle.checked = Boolean(settings.pauseExtensionsInInactiveProfile);
+    autoAddNewExtensionsCheckbox.checked = Boolean(settings.autoAddNewExtensions);
     parkActiveToggle.checked = Boolean(settings.parkActiveTabInHiddenProfile);
     autoReloadToggle.checked = Boolean(settings.autoReloadParkedTabOnSwitch);
     safeSleepToggle.checked = Boolean(settings.safeSleepMode);
@@ -268,6 +270,7 @@
         hibernateOnMinimize: true,
         minimizeDelaySeconds: 30,
         pauseExtensionsInInactiveProfile: false,
+        autoAddNewExtensions: false,
         parkActiveTabInHiddenProfile: true,
         autoReloadParkedTabOnSwitch: true,
         safeSleepMode: false,
@@ -337,6 +340,9 @@
 
   pauseExtsToggle.addEventListener('change', () =>
     updateSettings({ pauseExtensionsInInactiveProfile: pauseExtsToggle.checked })
+  );
+  autoAddNewExtensionsCheckbox.addEventListener('change', () =>
+    updateSettings({ autoAddNewExtensions: autoAddNewExtensionsCheckbox.checked })
   );
   selectAllExtensionsBtn.addEventListener('click', () =>
     updateSettings({ pausableExtensionIds: eligibleExtensionIds }, 'Selected all eligible extensions')

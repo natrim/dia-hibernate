@@ -8,6 +8,7 @@
 - **We do not collect, transmit, sell, or share any personal data.**
 - **Zero analytics, zero telemetry, zero tracking, and zero external network requests.**
 - Settings, selected and paused extension IDs, and parked tab URLs and titles are stored locally via `chrome.storage.local` and `chrome.storage.session`. Parked tab addresses use an opaque identifier so the original address can be restored across browser restarts.
+- When automatic selection is enabled, installed extension IDs are stored locally to distinguish new installs from updates.
 
 ## Permissions Used & Why
 - **`tabs`**: Reads tab URLs/titles/audible/pinned/discarded states locally to put inactive tabs to sleep (`chrome.tabs.discard`) and park hidden Spaces' active tabs without closing them.
