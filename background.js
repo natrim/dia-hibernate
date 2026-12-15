@@ -17,6 +17,7 @@ const markSegmenter = new Intl.Segmenter();
 const DEFAULT_SETTINGS = {
   enabled: true,
   timerMinutes: 5,
+  inactiveTabLimit: 0,
   discardTabsOnStartup: false,
   hibernateOnMinimize: true,
   minimizeDelaySeconds: 30,
@@ -119,6 +120,7 @@ function validSettings(settings) {
     if (
       (typeof DEFAULT_SETTINGS[key] === 'boolean' && typeof value === 'boolean') ||
       (key === 'timerMinutes' && Number.isInteger(value) && value >= 1 && value <= 240) ||
+      (key === 'inactiveTabLimit' && Number.isSafeInteger(value) && value >= 0) ||
       (key === 'minimizeDelaySeconds' && [10, 30, 60, 300].includes(value)) ||
       (key === 'sleepingTabMark' && isValidSleepingTabMark(value)) ||
       (key === 'whitelistedDomains' && Array.isArray(value) &&
@@ -809,6 +811,8 @@ async function runPeriodicCheck() {
     }
     pruneStaleRecoveryEntries(timers, liveIds, now);
 
+    let inactiveTabCount = 0;
+    const idleTabs = [];
     for (const tab of allTabs) {
       const key = String(tab.id);
       const inNonMinimizedWindow = probe.nonMinimizedWindowIds.has(tab.windowId);
@@ -820,13 +824,23 @@ async function runPeriodicCheck() {
       }
       if (!timers.tabLastSeen[key]) {
         timers.tabLastSeen[key] = now;
-        continue;
       }
+      if (!isTabEligibleForSleep(tab, settings)) continue;
+      inactiveTabCount++;
       if (now - timers.tabLastSeen[key] >= thresholdMs) {
-        // Active tabs inside minimized secondary windows can be parked cleanly
-        const allowPark = tab.active && !inNonMinimizedWindow;
-        const slept = await sleepSingleTab(tab, settings, allowPark);
-        if (slept) timers.tabLastSeen[key] = now;
+        idleTabs.push(tab);
+      }
+    }
+
+    let tabsToSleep = inactiveTabCount - settings.inactiveTabLimit;
+    if (tabsToSleep > 0) {
+      idleTabs.sort((a, b) => timers.tabLastSeen[a.id] - timers.tabLastSeen[b.id]);
+      for (const tab of idleTabs) {
+        if (await sleepSingleTab(tab, settings, false)) {
+          timers.tabLastSeen[tab.id] = now;
+          tabsToSleep--;
+          if (tabsToSleep === 0) break;
+        }
       }
     }
 

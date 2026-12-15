@@ -37,6 +37,7 @@ In **Dia Browser**, multiple profiles run as **Spaces inside a single browser wi
 ## Features at a Glance
 
 - **5-Minute Default Sleep Timer** (`1m` · `5m` · `10m` · `15m` · `30m` presets or any custom `1–240` min value per profile).
+- **Inactive Tab Limit:** Set **When inactive tabs exceed** to keep up to that many eligible background tabs loaded during regular inactivity checks. Only the longest-idle tabs past the timer can be put to sleep. Set the limit to `0` to use the timer alone.
 - **Sleep Background Tabs at Startup:** Enable this switch in the popup to discard eligible inactive tabs as the browser restores them. Tabs stay in place and load when selected. Existing tab protections apply, including pinned tabs by default. Some tabs may begin loading before the browser lets the extension discard them.
 - **Sleeping Tab Appearance:** Control icon dimming and title marking independently in **Profile & tab rules**. The title mark defaults to `☾` and accepts a custom character or emoji. Dimmed icons use a local crescent.
 - **Full Background Profile Hibernation:** Sleeps the active tab in hidden `Alt+1/2/3` Spaces. Extension pausing is off by default. Choose which extensions can pause in **Profile & tab rules**. If an extension fails to resume, the parked tab keeps its wake button available so you can retry before reopening the page.

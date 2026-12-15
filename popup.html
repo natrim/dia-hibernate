@@ -687,6 +687,15 @@
       <button class="preset-btn" data-min="30" type="button">30m</button>
     </div>
 
+    <div class="setting-row">
+      <div class="setting-text">
+        <label for="inactiveTabLimitInput" class="setting-label">When inactive tabs exceed</label>
+        <span id="inactiveTabLimitHint" class="setting-hint">Only loaded tabs eligible for sleep count</span>
+      </div>
+      <input id="inactiveTabLimitInput" class="min-input" type="number" min="0" step="1" value="0"
+             aria-describedby="inactiveTabLimitHint" />
+    </div>
+
     <div class="divider"></div>
 
     <div class="setting-row">

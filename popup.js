@@ -20,6 +20,7 @@
 
   const enabledToggle = document.getElementById('enabledToggle');
   const timerInput = document.getElementById('timerInput');
+  const inactiveTabLimitInput = document.getElementById('inactiveTabLimitInput');
   const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
   const discardOnStartupToggle = document.getElementById('discardOnStartupToggle');
   const minimizeToggle = document.getElementById('minimizeToggle');
@@ -218,6 +219,7 @@
 
     enabledToggle.checked = Boolean(settings.enabled);
     timerInput.value = String(settings.timerMinutes || 5);
+    inactiveTabLimitInput.value = String(settings.inactiveTabLimit);
     highlightPresets(settings.timerMinutes || 5);
 
     discardOnStartupToggle.checked = Boolean(settings.discardTabsOnStartup);
@@ -271,6 +273,7 @@
       settings: {
         enabled: true,
         timerMinutes: 5,
+        inactiveTabLimit: 0,
         discardTabsOnStartup: false,
         hibernateOnMinimize: true,
         minimizeDelaySeconds: 30,
@@ -322,6 +325,18 @@
     const val = Math.max(1, Math.min(240, parseInt(timerInput.value, 10) || 5));
     timerInput.value = String(val);
     updateSettings({ timerMinutes: val }, `Sleep timer set to ${val}m`);
+  });
+
+  inactiveTabLimitInput.addEventListener('change', () => {
+    const limit = inactiveTabLimitInput.value === '' && !inactiveTabLimitInput.validity.badInput
+      ? 0
+      : inactiveTabLimitInput.valueAsNumber;
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      inactiveTabLimitInput.value = String(currentSettings?.inactiveTabLimit ?? 0);
+      showToast('Enter a non-negative whole number');
+      return;
+    }
+    updateSettings({ inactiveTabLimit: limit });
   });
 
   presetBtns.forEach((btn) => {
