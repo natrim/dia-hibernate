@@ -797,6 +797,17 @@
                placeholder="&#9790;" maxlength="32" autocomplete="off" spellcheck="false" />
       </div>
 
+      <div class="sub-heading">Keep tabs awake</div>
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="pinnedToggle" class="setting-label">Pinned tabs</label>
+        </div>
+        <label class="switch">
+          <input id="pinnedToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
       <div class="setting-row">
         <div class="setting-text">
           <label for="audibleToggle" class="setting-label">Keep tabs playing audio awake</label>
@@ -809,10 +820,30 @@
 
       <div class="setting-row">
         <div class="setting-text">
-          <label for="pinnedToggle" class="setting-label">Include pinned tabs</label>
+          <label for="focusedSplitTabsToggle" class="setting-label">When either tab in a split view is focused</label>
         </div>
         <label class="switch">
-          <input id="pinnedToggle" type="checkbox" />
+          <input id="focusedSplitTabsToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="keepTabsOfflineToggle" class="setting-label">When the browser is offline</label>
+        </div>
+        <label class="switch">
+          <input id="keepTabsOfflineToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="unsavedFormsToggle" class="setting-label">When a form has unsubmitted changes</label>
+        </div>
+        <label class="switch">
+          <input id="unsavedFormsToggle" type="checkbox" />
           <span class="slider"></span>
         </label>
       </div>

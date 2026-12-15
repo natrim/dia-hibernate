@@ -45,6 +45,7 @@ In **Dia Browser**, multiple profiles run as **Spaces inside a single browser wi
 - **Sleep When Minimized:** Optional trigger (`10s` / `30s` / `1m` / `5m` delay) when minimizing the browser. Restoring from the taskbar wakes **only** your visible profile while other profiles stay asleep.
 - **Extra Hotspot Data-Saver Mode:** Turn off *Reload automatically on return* under **Profile & tab rules** so switching Spaces won't reload heavy pages until you press `Enter` or click **Wake & open page**.
 - **Smart Protections:** Never closes tabs, protects tabs playing audio/calls by default, and includes a 1-click **Keep this site awake** button.
+- **Keep Tabs Awake:** Turn on protection for focused split views, offline browsing, or unsubmitted HTML forms in **Profile & tab rules**. Split view protection requires browser support for the Split View API. The offline rule uses the browser's network status, and sites that save forms in place may stay protected until their fields reset or the page changes.
 
 ---
 

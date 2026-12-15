@@ -31,6 +31,9 @@ const DEFAULT_SETTINGS = {
   sleepingTabMark: '\u263E',
   dismissedProfileTip: false,
   protectAudibleTabs: true,
+  protectFocusedSplitTabs: false,
+  keepTabsAwakeOffline: false,
+  protectUnsavedForms: false,
   sleepPinnedTabs: false,
   whitelistedDomains: [],
   pausableExtensionIds: []
@@ -309,8 +312,13 @@ async function probeProfileVisibility() {
   };
 }
 
+function shouldKeepTabsOffline(settings) {
+  return settings.keepTabsAwakeOffline && navigator.onLine === false;
+}
+
 function isTabEligibleForSleep(tab, settings, url = tab?.url) {
   if (!tab || tab.discarded) return false;
+  if (shouldKeepTabsOffline(settings)) return false;
   if (!isWebUrl(url)) return false;
   if (settings.protectAudibleTabs && tab.audible) return false;
   if (!settings.sleepPinnedTabs && tab.pinned) return false;
@@ -318,7 +326,61 @@ function isTabEligibleForSleep(tab, settings, url = tab?.url) {
   return true;
 }
 
-async function discardTab(tabId) {
+async function hasUnsavedFormChanges(tabId) {
+  try {
+    const results = await waitForTabResponse(chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => Array.from(document.forms).some((form) => {
+        const submittedForms = globalThis.diaHibernateSubmittedForms;
+        if (submittedForms?.has(form)) return submittedForms.get(form);
+        return Array.from(form.elements).some((field) => {
+          if (field.matches(':disabled')) return false;
+          if (field instanceof HTMLInputElement) {
+            if (['button', 'hidden', 'image', 'reset', 'submit'].includes(field.type)) return false;
+            if (field.type === 'checkbox' || field.type === 'radio') {
+              return field.checked !== field.defaultChecked;
+            }
+            return field.validity.badInput || field.value !== field.defaultValue;
+          }
+          if (field instanceof HTMLTextAreaElement) return field.value !== field.defaultValue;
+          if (field instanceof HTMLSelectElement) {
+            const options = Array.from(field.options);
+            if (field.multiple) {
+              return options.some((option) => option.selected !== option.defaultSelected);
+            }
+            let defaultIndex = options.findLastIndex((option) => option.defaultSelected);
+            if (defaultIndex === -1 && field.size <= 1) {
+              defaultIndex = options.findIndex((option) => !option.matches(':disabled'));
+            }
+            return field.selectedIndex !== defaultIndex;
+          }
+          return false;
+        });
+      })
+    }));
+    return !results?.length || results.some((frame) => frame.result !== false);
+  } catch (_) {
+    return true;
+  }
+}
+
+async function canSleepTab(tab, settings, url = tab?.url) {
+  if (!isTabEligibleForSleep(tab, settings, url)) return false;
+  if (settings.protectFocusedSplitTabs && tab.splitViewId >= 0) {
+    const focused = await chrome.tabs.query({
+      active: true,
+      windowId: tab.windowId,
+      splitViewId: tab.splitViewId
+    });
+    if (focused.length) return false;
+  }
+  return !settings.protectUnsavedForms ||
+    tab.status === 'unloaded' ||
+    !await hasUnsavedFormChanges(tab.id);
+}
+
+async function discardTab(tabId, settings) {
+  if (shouldKeepTabsOffline(settings)) return false;
   try {
     return (await chrome.tabs.discard(tabId))?.discarded === true;
   } catch (_) {
@@ -335,8 +397,8 @@ async function discardStartupTab(tab, settings) {
     startupTabsAwaitingUrl.add(tab.id);
     return;
   }
-  if (!isParkedUrl(tab.url) && isTabEligibleForSleep(tab, settings, url)) {
-    await discardTab(tab.id);
+  if (!isParkedUrl(tab.url) && await canSleepTab(tab, settings, url)) {
+    await discardTab(tab.id, settings);
   }
 }
 
@@ -375,132 +437,18 @@ async function applySleepingAppearanceBeforeDiscard(tabId, settings) {
   }
 }
 
-async function restoreDimmedAppearance(tabId) {
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        if (typeof window.__diaOrigTitle === 'string') {
-          document.title = window.__diaOrigTitle;
-          delete window.__diaOrigTitle;
-        } else if (document.title.startsWith('\u263E ')) {
-          document.title = document.title.replace(/^(\u263E\s*)+/, '');
-        }
-
-        if (Array.isArray(window.__diaOrigIcons)) {
-          document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"]').forEach((el) => el.remove());
-          const target = document.head || document.documentElement;
-          for (const item of window.__diaOrigIcons) {
-            if (!item.href) continue;
-            const link = document.createElement('link');
-            link.rel = item.rel;
-            link.href = item.href;
-            target.appendChild(link);
-          }
-          delete window.__diaOrigIcons;
-        }
-      }
-    });
-  } catch (_) {
-    // Tab closed or non-scriptable
-  }
-}
-
-async function parkTab(tab) {
-  const cleanTitle = stripSleepPrefix(tab.title || tab.url);
-  // Keep parked.html strictly 0-byte offline and avoid bloating URLs with huge base64 icons
-  const safeFav =
-    tab.favIconUrl && tab.favIconUrl.startsWith('data:') && tab.favIconUrl.length <= 2048
-      ? tab.favIconUrl
-      : '';
-
-  const params = new URLSearchParams({
-    url: tab.url,
-    title: cleanTitle || tab.url,
-    ts: String(Date.now())
-  });
-  if (safeFav) {
-    params.set('fav', safeFav);
-  }
-
-  try {
-    await chrome.tabs.update(tab.id, { url: `${PARKED_PAGE}?${params.toString()}` });
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-async function trackDiscardedTab(tabId, url) {
-  const timers = await getRuntimeTimers();
-  timers.sleptTabRecovery[String(tabId)] = {
-    url: url || '',
-    discardedAt: Date.now(),
-    wokenAt: null,
-    retried: false
-  };
-  await saveRuntimeTimers(timers);
-}
-
-async function recoverDiscardedTabIfBlank(tabId) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || !tab.active || tab.discarded || tab.status !== 'complete' || isInternalOrUnsupportedUrl(tab.url)) {
-      return;
-    }
-
-    const timers = await getRuntimeTimers();
-    const key = String(tabId);
-    const entry = timers.sleptTabRecovery[key];
-    if (!entry) return;
-
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        if (document.visibilityState !== 'visible') {
-          return { isEmptyDocument: false };
-        }
-
-        // Safe 0-byte layout & repaint kick without mutating <html> transform (preserves position:fixed)
-        if (document.documentElement) {
-          void document.documentElement.offsetHeight;
-        }
-        window.dispatchEvent(new Event('resize'));
-
-        const body = document.body;
-        const head = document.head;
-        const hasBodyText = Boolean(body && body.innerText && body.innerText.trim().length > 0);
-        const bodyChildren = body ? body.childElementCount : 0;
-        const headChildren = head ? head.childElementCount : 0;
-        const isEmptyDocument = !body || (!hasBodyText && bodyChildren === 0 && headChildren === 0);
-        return { isEmptyDocument };
-      }
-    });
-
-    const isEmpty = Boolean(results && results[0] && results[0].result && results[0].result.isEmptyDocument);
-    if (isEmpty && !entry.retried) {
-      entry.retried = true;
-      timers.sleptTabRecovery[key] = entry;
-      await saveRuntimeTimers(timers);
-      await chrome.tabs.reload(tabId, { bypassCache: true });
-    }
-  } catch (_) {
-    // Tab closed, navigated to internal URL, or not scriptable
-  }
-}
-
-async function sleepSingleTab(tab, settings, allowParkActiveFallback, opts = {}) {
-  if (!isTabEligibleForSleep(tab, settings)) return false;
+async function sleepSingleTab(tab, settings, allowParkActiveFallback) {
+  if (!await canSleepTab(tab, settings)) return false;
 
   if (!tab.active) {
     if (settings.dimSleepingTabs || settings.markSleepingTabs) {
       await applySleepingAppearanceBeforeDiscard(tab.id, settings);
     }
-    return discardTab(tab.id);
+    return discardTab(tab.id, settings);
   } else {
-    if (await discardTab(tab.id)) return true;
+    if (await discardTab(tab.id, settings)) return true;
 
-    if (allowParkActiveFallback && settings.parkActiveTabInHiddenProfile) {
+    if (allowParkActiveFallback && settings.parkActiveTabInHiddenProfile && !shouldKeepTabsOffline(settings)) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
       if (current?.url !== tab.url || current.pendingUrl) return false;
       const parkedUrl = await storeParkedPage({ url: tab.url, title: tab.title || tab.url });
@@ -623,7 +571,7 @@ async function restorePausedExtensions() {
 
 async function hibernateWholeProfile(reason) {
   const settings = await getSettings();
-  if (!await canHibernate(reason)) {
+  if (shouldKeepTabsOffline(settings) || !await canHibernate(reason)) {
     return { sleptCount: 0, pausedExtensionsCount: 0 };
   }
   const pausedExtensionsCount = await pauseOtherExtensions(settings, reason);
@@ -806,6 +754,7 @@ async function runPeriodicCheck() {
 
     const allTabs = await chrome.tabs.query({});
     const liveIds = new Set(allTabs.map((t) => String(t.id)));
+    const focusedSplitIds = new Set(allTabs.filter((tab) => tab.active).map((tab) => tab.splitViewId));
     for (const key of Object.keys(timers.tabLastSeen)) {
       if (!liveIds.has(key)) delete timers.tabLastSeen[key];
     }
@@ -825,7 +774,10 @@ async function runPeriodicCheck() {
       if (!timers.tabLastSeen[key]) {
         timers.tabLastSeen[key] = now;
       }
-      if (!isTabEligibleForSleep(tab, settings)) continue;
+      if (!isTabEligibleForSleep(tab, settings) ||
+          (settings.protectFocusedSplitTabs && tab.splitViewId >= 0 && focusedSplitIds.has(tab.splitViewId))) {
+        continue;
+      }
       inactiveTabCount++;
       if (now - timers.tabLastSeen[key] >= thresholdMs) {
         idleTabs.push(tab);
