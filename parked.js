@@ -3,8 +3,10 @@
 (function () {
   const params = new URLSearchParams(window.location.search);
   const targetUrl = params.get('url') || '';
-  const targetTitle = params.get('title') || targetUrl || 'Sleeping tab';
+  const rawTitle = params.get('title') || targetUrl || 'Sleeping tab';
+  const targetTitle = rawTitle.replace(/^(\u263E\s*)+/, '') || targetUrl || 'Sleeping tab';
   const favUrl = params.get('fav') || '';
+  const parkedAt = Number(params.get('ts') || 0);
 
   const titleEl = document.getElementById('pageTitle');
   const urlEl = document.getElementById('pageUrl');
@@ -36,7 +38,8 @@
     domainTag.textContent = '';
   }
 
-  if (favUrl && (favUrl.startsWith('http://') || favUrl.startsWith('https://') || favUrl.startsWith('data:'))) {
+  // Strictly 0-byte offline: only render small inline data: favicons, never fetch remote http(s) URLs
+  if (favUrl && favUrl.startsWith('data:') && favUrl.length <= 2048) {
     favEl.src = favUrl;
     favEl.style.display = 'block';
     favEl.addEventListener('error', () => {
@@ -47,21 +50,32 @@
   let wasHidden = document.visibilityState !== 'visible';
   let waking = false;
 
+  const isSafeHttpUrl =
+    targetUrl.startsWith('http://') || targetUrl.startsWith('https://');
+
   function wakeAndMaybeNavigate(forceNavigate) {
     if (waking) return;
     waking = true;
     resumeLabel.textContent = 'Waking profile...';
 
-    chrome.runtime.sendMessage({ type: 'WAKE_PROFILE' }, (resp) => {
-      void chrome.runtime.lastError;
-      const autoReload = resp && resp.autoReloadParkedTabOnSwitch !== false;
-      if ((forceNavigate || autoReload) && targetUrl) {
-        window.location.replace(targetUrl);
-      } else {
-        waking = false;
-        resumeLabel.textContent = 'Open page now (profile awake)';
+    chrome.runtime.sendMessage(
+      {
+        type: 'WAKE_PROFILE',
+        targetUrl: isSafeHttpUrl ? targetUrl : '',
+        forceNavigate: Boolean(forceNavigate)
+      },
+      (resp) => {
+        void chrome.runtime.lastError;
+        if (resp && resp.navigated) return;
+        const autoReload = resp && resp.autoReloadParkedTabOnSwitch !== false;
+        if ((forceNavigate || autoReload) && isSafeHttpUrl) {
+          window.location.replace(targetUrl);
+        } else {
+          waking = false;
+          resumeLabel.textContent = 'Open page now (profile awake)';
+        }
       }
-    });
+    );
   }
 
   resumeBtn.addEventListener('click', () => wakeAndMaybeNavigate(true));
@@ -80,4 +94,13 @@
       wakeAndMaybeNavigate(false);
     }
   });
+
+  // If Dia restored this parked tab directly into a visible Space (e.g. after browser restart),
+  // auto-wake it as long as it wasn't just manually parked in the last few seconds.
+  if (document.visibilityState === 'visible' && isSafeHttpUrl) {
+    const ageMs = parkedAt > 0 ? Date.now() - parkedAt : Infinity;
+    if (ageMs > 3000) {
+      wakeAndMaybeNavigate(false);
+    }
+  }
 })();

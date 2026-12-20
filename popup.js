@@ -28,6 +28,7 @@
   const pauseExtsToggle = document.getElementById('pauseExtsToggle');
   const parkActiveToggle = document.getElementById('parkActiveToggle');
   const autoReloadToggle = document.getElementById('autoReloadToggle');
+  const safeSleepToggle = document.getElementById('safeSleepToggle');
   const dimTabsToggle = document.getElementById('dimTabsToggle');
   const audibleToggle = document.getElementById('audibleToggle');
   const pinnedToggle = document.getElementById('pinnedToggle');
@@ -127,6 +128,16 @@
     });
   }
 
+  function findMatchingWhitelistRule(host, domains) {
+    if (!host) return null;
+    return (
+      (domains || []).find((d) => {
+        const clean = String(d).trim().toLowerCase();
+        return clean && (host === clean || host.endsWith('.' + clean));
+      }) || null
+    );
+  }
+
   function renderWhitelistPill() {
     if (!currentHost || !currentSettings) {
       whitelistSiteBtn.style.display = 'none';
@@ -136,9 +147,14 @@
     whitelistHost.textContent = currentHost;
 
     const list = currentSettings.whitelistedDomains || [];
-    const isProtected = list.includes(currentHost);
+    const matchedRule = findMatchingWhitelistRule(currentHost, list);
+    const isProtected = Boolean(matchedRule);
     whitelistSiteBtn.classList.toggle('protected', isProtected);
-    whitelistLabel.textContent = isProtected ? 'Keeping site awake \u2713' : 'Keep this site awake';
+    whitelistLabel.textContent = isProtected
+      ? matchedRule === currentHost
+        ? 'Keeping site awake \u2713'
+        : `Awake via ${matchedRule} \u2713`
+      : 'Keep this site awake';
   }
 
   function renderStatus(resp) {
@@ -197,6 +213,7 @@
     pauseExtsToggle.checked = Boolean(settings.pauseExtensionsInInactiveProfile);
     parkActiveToggle.checked = Boolean(settings.parkActiveTabInHiddenProfile);
     autoReloadToggle.checked = Boolean(settings.autoReloadParkedTabOnSwitch);
+    safeSleepToggle.checked = Boolean(settings.safeSleepMode);
     dimTabsToggle.checked = settings.dimSleepingTabs !== false;
     audibleToggle.checked = Boolean(settings.protectAudibleTabs);
     pinnedToggle.checked = Boolean(settings.sleepPinnedTabs);
@@ -238,6 +255,7 @@
         pauseExtensionsInInactiveProfile: true,
         parkActiveTabInHiddenProfile: true,
         autoReloadParkedTabOnSwitch: true,
+        safeSleepMode: false,
         dimSleepingTabs: true,
         dismissedProfileTip: true,
         protectAudibleTabs: true,
@@ -320,6 +338,12 @@
   autoReloadToggle.addEventListener('change', () =>
     updateSettings({ autoReloadParkedTabOnSwitch: autoReloadToggle.checked })
   );
+  safeSleepToggle.addEventListener('change', () =>
+    updateSettings(
+      { safeSleepMode: safeSleepToggle.checked },
+      safeSleepToggle.checked ? 'Safe sleep enabled' : 'Using native tab discard'
+    )
+  );
   dimTabsToggle.addEventListener('change', () =>
     updateSettings({ dimSleepingTabs: dimTabsToggle.checked })
   );
@@ -360,15 +384,17 @@
 
   whitelistSiteBtn.addEventListener('click', () => {
     if (!currentHost || !currentSettings) return;
-    const list = new Set(currentSettings.whitelistedDomains || []);
+    const domains = currentSettings.whitelistedDomains || [];
+    const matchedRule = findMatchingWhitelistRule(currentHost, domains);
+    let next;
     let msg;
-    if (list.has(currentHost)) {
-      list.delete(currentHost);
-      msg = `${currentHost} can sleep again`;
+    if (matchedRule) {
+      next = domains.filter((d) => d !== matchedRule);
+      msg = `${matchedRule} can sleep again`;
     } else {
-      list.add(currentHost);
+      next = Array.from(new Set([...domains, currentHost]));
       msg = `Keeping ${currentHost} awake`;
     }
-    updateSettings({ whitelistedDomains: Array.from(list) }, msg);
+    updateSettings({ whitelistedDomains: next }, msg);
   });
 })();
