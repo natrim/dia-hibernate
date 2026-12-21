@@ -260,7 +260,7 @@
   }
 
   function updateSettings(partial, toastMessage) {
-    chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings: partial }, (resp) => {
+    chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings: partial, activeTabId }, (resp) => {
       void chrome.runtime.lastError;
       if (resp && resp.ok) {
         currentSettings = resp.settings;
@@ -441,7 +441,7 @@
   });
 
   wakeBtn.addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'WAKE_PROFILE' }, (resp) => {
+    chrome.runtime.sendMessage({ type: 'WAKE_PROFILE', activeTabId }, (resp) => {
       void chrome.runtime.lastError;
       if (!resp?.ok) {
         showToast('Could not wake profile');

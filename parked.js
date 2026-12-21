@@ -96,6 +96,7 @@
     document.getElementById('domainTag').textContent = new URL(url).hostname;
     ready = true;
     resumeBtn.disabled = false;
+    if (Date.now() - (resp.page.parkedAt || 0) > 8000) activated = true;
     wakeOnReturn();
   });
 })();
