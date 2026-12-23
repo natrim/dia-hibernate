@@ -3,10 +3,7 @@
 (function () {
   const resumeBtn = document.getElementById('resumeBtn');
   const resumeLabel = document.getElementById('resumeLabel');
-  let wasHidden = document.visibilityState !== 'visible';
-  let hadFocus = document.hasFocus();
-  let lostFocus = false;
-  let activated = false;
+  let wakeOnFocus = false;
   let tabId;
   let ready = false;
   let waking = false;
@@ -18,7 +15,10 @@
 
     chrome.runtime.sendMessage({ type: 'WAKE_PROFILE', openPage }, (resp) => {
       void chrome.runtime.lastError;
-      if (!resp?.ok) {
+      if (resp?.waitingForFocus) {
+        wakeOnFocus = true;
+        resumeLabel.textContent = 'Wake & open page';
+      } else if (!resp?.ok) {
         resumeLabel.textContent = 'Could not wake profile. Retry';
       } else if (resp.pendingExtensions > 0) {
         resumeLabel.textContent = 'Extensions still paused. Retry';
@@ -36,38 +36,36 @@
     });
   }
 
-  resumeBtn.addEventListener('click', () => wakeAndMaybeNavigate(true));
+  resumeBtn.addEventListener('click', (event) => {
+    if (event.isTrusted && document.visibilityState === 'visible' && document.hasFocus()) {
+      wakeAndMaybeNavigate(true);
+    }
+  });
 
   window.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') {
+    if (event.isTrusted && document.visibilityState === 'visible' && document.hasFocus() &&
+        (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       wakeAndMaybeNavigate(true);
     }
   });
 
   function wakeOnReturn() {
-    const focused = document.hasFocus();
-    if (hadFocus && !focused) lostFocus = true;
-    hadFocus = focused;
-    if (document.visibilityState !== 'visible') {
-      wasHidden = true;
-      return;
-    }
-    if (!ready || waking || !(wasHidden || activated || (lostFocus && focused))) return;
-    wasHidden = false;
-    lostFocus = false;
-    activated = false;
+    if (!ready || waking || !wakeOnFocus || document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    wakeOnFocus = false;
     wakeAndMaybeNavigate(false);
   }
 
-  document.addEventListener('visibilitychange', wakeOnReturn);
+  document.addEventListener('visibilitychange', (event) => {
+    if (!event.isTrusted) return;
+    wakeOnFocus = document.visibilityState === 'visible';
+    wakeOnReturn();
+  });
   window.addEventListener('focus', wakeOnReturn);
-  window.addEventListener('blur', wakeOnReturn);
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || sender.tab ||
         msg?.type !== 'CHECK_PARKED_TAB' || msg.tabId !== tabId || msg.url !== window.location.href) return;
-    if (msg.activated === true) activated = true;
     wakeOnReturn();
     sendResponse(true);
   });
@@ -96,7 +94,6 @@
     document.getElementById('domainTag').textContent = new URL(url).hostname;
     ready = true;
     resumeBtn.disabled = false;
-    if (Date.now() - (resp.page.parkedAt || 0) > 8000) activated = true;
     wakeOnReturn();
   });
 })();

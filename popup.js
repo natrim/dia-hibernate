@@ -23,6 +23,7 @@
   const inactiveTabLimitInput = document.getElementById('inactiveTabLimitInput');
   const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
   const discardOnStartupToggle = document.getElementById('discardOnStartupToggle');
+  const profileSwitchDelaySelect = document.getElementById('profileSwitchDelaySelect');
   const minimizeToggle = document.getElementById('minimizeToggle');
   const minimizeExtraRow = document.getElementById('minimizeExtraRow');
   const minimizeDelaySelect = document.getElementById('minimizeDelaySelect');
@@ -226,6 +227,7 @@
     highlightPresets(settings.timerMinutes || 5);
 
     discardOnStartupToggle.checked = Boolean(settings.discardTabsOnStartup);
+    profileSwitchDelaySelect.value = String(settings.profileSwitchDelaySeconds);
     minimizeToggle.checked = Boolean(settings.hibernateOnMinimize);
     minimizeExtraRow.classList.toggle('dimmed', !settings.hibernateOnMinimize);
     minimizeDelaySelect.value = String(settings.minimizeDelaySeconds || 30);
@@ -281,6 +283,7 @@
         timerMinutes: 5,
         inactiveTabLimit: 0,
         discardTabsOnStartup: false,
+        profileSwitchDelaySeconds: 30,
         hibernateOnMinimize: true,
         minimizeDelaySeconds: 30,
         pauseExtensionsInInactiveProfile: false,
@@ -358,6 +361,10 @@
 
   discardOnStartupToggle.addEventListener('change', () =>
     updateSettings({ discardTabsOnStartup: discardOnStartupToggle.checked })
+  );
+
+  profileSwitchDelaySelect.addEventListener('change', () =>
+    updateSettings({ profileSwitchDelaySeconds: Number(profileSwitchDelaySelect.value) })
   );
 
   minimizeToggle.addEventListener('change', () => {

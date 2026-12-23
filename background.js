@@ -1,7 +1,7 @@
 'use strict';
 
 const ALARM_NAME = 'dia-hibernate-tick';
-const MINIMIZE_ALARM_NAME = 'dia-hibernate-minimize';
+const HIBERNATE_ALARM_NAME = 'dia-hibernate-minimize';
 const STARTUP_DISCARD_WINDOW_MS = 5000;
 const TAB_RESPONSE_TIMEOUT_MS = 300;
 const PARKED_PAGE = chrome.runtime.getURL('parked.html');
@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS = {
   discardTabsOnStartup: false,
   hibernateOnMinimize: true,
   minimizeDelaySeconds: 30,
+  profileSwitchDelaySeconds: 30,
   pauseExtensionsInInactiveProfile: false,
   autoAddNewExtensions: false,
   parkActiveTabInHiddenProfile: true,
@@ -47,7 +48,7 @@ const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED
 let opQueue = Promise.resolve();
 let settingsQueue = Promise.resolve();
 let startupDiscardUntil = 0;
-let minimizeTimerHandle = null;
+let hibernateTimerHandle = null;
 const startupTabsAwaitingUrl = new Set();
 
 function enqueue(fn) {
@@ -126,7 +127,7 @@ function validSettings(settings) {
       (typeof DEFAULT_SETTINGS[key] === 'boolean' && typeof value === 'boolean') ||
       (key === 'timerMinutes' && Number.isInteger(value) && value >= 1 && value <= 240) ||
       (key === 'inactiveTabLimit' && Number.isSafeInteger(value) && value >= 0) ||
-      (key === 'minimizeDelaySeconds' && [10, 30, 60, 300].includes(value)) ||
+      ((key === 'minimizeDelaySeconds' || key === 'profileSwitchDelaySeconds') && [10, 30, 60, 300].includes(value)) ||
       (key === 'sleepingTabMark' && isValidSleepingTabMark(value)) ||
       (key === 'whitelistedDomains' && Array.isArray(value) &&
         value.every((domain) => typeof domain === 'string')) ||
@@ -162,14 +163,13 @@ async function getRuntimeTimers() {
   const store = chrome.storage.session || chrome.storage.local;
   const data = await store.get([
     'tabLastSeen',
-    'profileLastVisibleAt',
+    'hiddenSince',
     'minimizedSince',
     'manualHibernateGraceUntil'
   ]);
-  const now = Date.now();
   return {
     tabLastSeen: data.tabLastSeen || {},
-    profileLastVisibleAt: data.profileLastVisibleAt || now,
+    hiddenSince: data.hiddenSince || null,
     minimizedSince: data.minimizedSince || null,
     manualHibernateGraceUntil: data.manualHibernateGraceUntil || 0
   };
@@ -225,27 +225,27 @@ function isWhitelisted(url, whitelistedDomains) {
   });
 }
 
-function clearMinimizeSchedule() {
-  if (minimizeTimerHandle !== null) {
-    clearTimeout(minimizeTimerHandle);
-    minimizeTimerHandle = null;
+function clearHibernateSchedule() {
+  if (hibernateTimerHandle !== null) {
+    clearTimeout(hibernateTimerHandle);
+    hibernateTimerHandle = null;
   }
   if (chrome.alarms && chrome.alarms.clear) {
-    chrome.alarms.clear(MINIMIZE_ALARM_NAME);
+    chrome.alarms.clear(HIBERNATE_ALARM_NAME);
   }
 }
 
-function scheduleMinimizeCheck(delayMs) {
-  clearMinimizeSchedule();
+function scheduleHibernateCheck(delayMs) {
+  clearHibernateSchedule();
   const safeDelay = Math.max(1000, delayMs);
   if (safeDelay < 30000) {
-    minimizeTimerHandle = setTimeout(() => {
-      minimizeTimerHandle = null;
+    hibernateTimerHandle = setTimeout(() => {
+      hibernateTimerHandle = null;
       enqueue(runPeriodicCheck);
     }, safeDelay + 50);
   }
   if (chrome.alarms && chrome.alarms.create) {
-    chrome.alarms.create(MINIMIZE_ALARM_NAME, { when: Date.now() + Math.max(safeDelay, 30000) });
+    chrome.alarms.create(HIBERNATE_ALARM_NAME, { when: Date.now() + Math.max(safeDelay, 30000) });
   }
 }
 
@@ -253,7 +253,10 @@ async function checkTabDomVisibility(tabId) {
   try {
     const results = await waitForTabResponse(chrome.scripting.executeScript({
       target: { tabId },
-      func: () => document.visibilityState === 'visible'
+      func: () => ({
+        visibility: document.visibilityState,
+        focused: document.hasFocus()
+      })
     }));
     return results?.[0]?.result ?? null;
   } catch (_) {
@@ -261,32 +264,55 @@ async function checkTabDomVisibility(tabId) {
   }
 }
 
-function notifyParkedTab(tab, activated) {
+async function checkProfileTabVisibility(tab, win) {
+  if (win.state === 'minimized') return { visible: false, foreground: false };
+  const parked = isParkedUrl(tab.url);
+  const page = !tab.discarded && isWebUrl(tab.url)
+    ? await checkTabDomVisibility(tab.id)
+    : null;
+  if (page) {
+    const visible = page.visibility === 'visible';
+    return {
+      visible: page.visibility === 'hidden' ? false : visible || null,
+      foreground: win.focused === true && visible && page.focused
+    };
+  }
+  const visible = win.focused && !parked && !tab.discarded ? true : null;
+  return { visible, foreground: visible === true && !isWebUrl(tab.url) };
+}
+
+async function isForegroundProfileTab(tab) {
+  if (!tab?.active) return false;
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  return win !== null && (await checkProfileTabVisibility(tab, win)).foreground;
+}
+
+function notifyParkedTab(tab) {
   const { id: tabId, url } = tab;
-  return chrome.runtime.sendMessage({ type: 'CHECK_PARKED_TAB', tabId, url, activated }).catch(() => false);
+  return chrome.runtime.sendMessage({ type: 'CHECK_PARKED_TAB', tabId, url }).catch(() => false);
 }
 
 /**
  * Probes whether THIS Chromium profile's Space is currently visible inside Dia's single window.
- * Distinguishes genuinely hidden Spaces (visibilityState === 'hidden') from focused internal or
- * restricted pages (dia://extensions, chrome://*, local PDFs, Chrome Web Store) so the active
- * profile never falsely hibernates while the user is actively using it.
+ * Losing window focus can leave a profile visible, for example when Task Manager opens.
+ * Window focus can confirm a return to an internal page, but cannot confirm that it is hidden.
  */
 async function probeProfileVisibility() {
   const windows = await chrome.windows.getAll({ populate: true });
   if (!windows || windows.length === 0) {
-    return { allMinimized: false, allHidden: false, visibleTabIds: [], nonMinimizedWindowIds: new Set() };
+    return { allMinimized: false, allHidden: false, visibleTabIds: [], hasForegroundTab: false, nonMinimizedWindowIds: new Set() };
   }
 
   const allMinimized = windows.every((w) => w.state === 'minimized');
   if (allMinimized) {
-    return { allMinimized: true, allHidden: true, visibleTabIds: [], nonMinimizedWindowIds: new Set() };
+    return { allMinimized: true, allHidden: true, visibleTabIds: [], hasForegroundTab: false, nonMinimizedWindowIds: new Set() };
   }
 
   const visibleTabIds = [];
   const nonMinimizedWindowIds = new Set();
   let checkedTabs = 0;
   let unknown = false;
+  let hasForegroundTab = false;
   for (const win of windows) {
     if (win.state === 'minimized') continue;
     nonMinimizedWindowIds.add(win.id);
@@ -294,14 +320,11 @@ async function probeProfileVisibility() {
     for (const tab of win.tabs || []) {
       if (!tab.active) continue;
       checkedTabs++;
-      if (isParkedUrl(tab.url)) void notifyParkedTab(tab, false);
-      const visible = !tab.discarded && isWebUrl(tab.url)
-        ? await checkTabDomVisibility(tab.id)
-        : null;
-      if (visible === true || (visible === null && win.focused && !isParkedUrl(tab.url) && !tab.discarded)) {
-        visibleTabIds.push(tab.id);
-      }
+      if (isParkedUrl(tab.url)) void notifyParkedTab(tab);
+      const { visible, foreground } = await checkProfileTabVisibility(tab, win);
+      if (visible === true) visibleTabIds.push(tab.id);
       if (visible === null) unknown = true;
+      if (foreground) hasForegroundTab = true;
     }
   }
 
@@ -309,6 +332,7 @@ async function probeProfileVisibility() {
     allMinimized: false,
     allHidden: checkedTabs > 0 && !unknown && visibleTabIds.length === 0,
     visibleTabIds,
+    hasForegroundTab,
     nonMinimizedWindowIds
   };
 }
@@ -506,9 +530,7 @@ async function storeParkedPage(page) {
   return url;
 }
 
-async function canHibernate(reason) {
-  if (reason === 'manual-button') return true;
-  const probe = await probeProfileVisibility();
+function canHibernate(probe, reason) {
   return reason === 'window-minimized' ? probe.allMinimized : probe.allHidden;
 }
 
@@ -516,7 +538,19 @@ function isOtherExtension(ext) {
   return ext.type === 'extension' && ext.id !== chrome.runtime.id;
 }
 
-async function pauseOtherExtensions(settings, reason) {
+async function traceExtensionSleep(event, details) {
+  try {
+    const { extensionSleepTrace } = await chrome.storage.session.get('extensionSleepTrace');
+    if (!Array.isArray(extensionSleepTrace)) return;
+    await chrome.storage.session.set({
+      extensionSleepTrace: [...extensionSleepTrace.slice(-79), { at: new Date().toISOString(), event, ...details }]
+    });
+  } catch (err) {
+    console.warn('[DiaHibernate] Could not record extension sleep trace:', err);
+  }
+}
+
+async function pauseOtherExtensions(settings) {
   const { pausedExtensionIds } = await getPersistentState();
   const paused = new Set(pausedExtensionIds);
   if (!settings.pauseExtensionsInInactiveProfile || settings.pausableExtensionIds.length === 0) {
@@ -534,25 +568,30 @@ async function pauseOtherExtensions(settings, reason) {
   );
 
   for (const ext of toPause) {
-    if (!await canHibernate(reason)) break;
     paused.add(ext.id);
     await chrome.storage.local.set({ pausedExtensionIds: [...paused] });
     try {
       await chrome.management.setEnabled(ext.id, false);
     } catch (err) {
-      paused.delete(ext.id);
-      await chrome.storage.local.set({ pausedExtensionIds: [...paused] });
       console.warn('[DiaHibernate] Could not pause extension', ext.id, err);
     }
+    const current = await chrome.management.get(ext.id).catch(() => null);
+    if (current?.enabled) {
+      paused.delete(ext.id);
+      await chrome.storage.local.set({ pausedExtensionIds: [...paused] });
+    }
   }
+  await traceExtensionSleep('pause-attempt', { candidates: toPause.length, tracked: paused.size });
   return paused.size;
 }
 
 async function restorePausedExtensions(idsToRestore) {
+  const caller = new Error().stack?.match(/background\.js:\d+:\d+/g)?.slice(1, 4);
   const { pausedExtensionIds: ids } = await getPersistentState();
   const remaining = [];
   let restored = 0;
   if (ids.length > 0) {
+    await traceExtensionSleep('restore-requested', { caller, tracked: ids.length });
     const installed = new Map((await chrome.management.getAll()).map((ext) => [ext.id, ext]));
     for (const id of new Set(ids)) {
       const ext = installed.get(id);
@@ -563,12 +602,17 @@ async function restorePausedExtensions(idsToRestore) {
       }
       try {
         await chrome.management.setEnabled(id, true);
-        restored++;
+        if ((await chrome.management.get(id)).enabled) {
+          restored++;
+        } else {
+          remaining.push(id);
+        }
       } catch (err) {
         remaining.push(id);
         console.warn('[DiaHibernate] Could not re-enable extension', id, err);
       }
     }
+    await traceExtensionSleep('restore-completed', { restored, pending: remaining.length });
   }
   await chrome.storage.local.set({
     pausedExtensionIds: remaining,
@@ -580,15 +624,16 @@ async function restorePausedExtensions(idsToRestore) {
 async function hibernateWholeProfile(reason) {
   const settings = await getSettings();
   const isManual = reason === 'manual-button';
-  if (shouldKeepTabsOffline(settings) || !await canHibernate(reason)) {
+  if (shouldKeepTabsOffline(settings) || (!isManual && !canHibernate(await probeProfileVisibility(), reason))) {
     return { sleptCount: 0, pausedExtensionsCount: 0 };
   }
-  const pausedExtensionsCount = await pauseOtherExtensions(settings, reason);
-  if (!await canHibernate(reason)) {
-    const restored = await restorePausedExtensions();
+  const pausedExtensionsCount = await pauseOtherExtensions(settings);
+  const probe = isManual ? null : await probeProfileVisibility();
+  if (probe?.hasForegroundTab) {
+    const restored = await wakeProfile();
     return { sleptCount: 0, pausedExtensionsCount: restored.pendingExtensions };
   }
-  const tabs = await chrome.tabs.query({});
+  const tabs = !probe || canHibernate(probe, reason) ? await chrome.tabs.query({}) : [];
   const results = await Promise.allSettled(tabs.map((tab) => sleepSingleTab(tab, settings, true)));
   for (const result of results) {
     if (result.status === 'rejected') console.warn('[DiaHibernate] Could not sleep tab:', result.reason);
@@ -606,7 +651,7 @@ async function hibernateWholeProfile(reason) {
     await saveRuntimeTimers(timers);
   }
 
-  clearMinimizeSchedule();
+  clearHibernateSchedule();
   await updateBadge();
   const sleptCount = results.filter((result) => result.status === 'fulfilled' && result.value).length;
   return { sleptCount, pausedExtensionsCount };
@@ -629,10 +674,10 @@ async function sleepInactiveTabsNow(includeActive) {
 
 async function wakeProfile(activeTabId) {
   const now = Date.now();
-  clearMinimizeSchedule();
+  clearHibernateSchedule();
 
   const timers = await getRuntimeTimers();
-  timers.profileLastVisibleAt = now;
+  timers.hiddenSince = null;
   timers.minimizedSince = null;
   timers.manualHibernateGraceUntil = 0;
   if (activeTabId) {
@@ -727,21 +772,26 @@ async function recoverDiscardedTabIfBlank(tabId) {
 
 async function runPeriodicCheck() {
   const settings = await getSettings();
+  const timers = await getRuntimeTimers();
   if (!settings.enabled) {
-    clearMinimizeSchedule();
+    clearHibernateSchedule();
+    if (timers.hiddenSince !== null) {
+      timers.hiddenSince = null;
+      await saveRuntimeTimers(timers);
+    }
     await updateBadge();
     return;
   }
 
   const now = Date.now();
   const thresholdMs = Math.max(1, Number(settings.timerMinutes) || 5) * 60 * 1000;
-  const timers = await getRuntimeTimers();
   const pState = await getPersistentState();
 
   const probe = await probeProfileVisibility();
 
   // 1. Browser window minimized trigger
   if (probe.allMinimized) {
+    timers.hiddenSince = null;
     if (!timers.minimizedSince) {
       timers.minimizedSince = now;
       await saveRuntimeTimers(timers);
@@ -753,13 +803,16 @@ async function runPeriodicCheck() {
         await hibernateWholeProfile('window-minimized');
         return;
       }
-      scheduleMinimizeCheck(minDelayMs - elapsed);
+      scheduleHibernateCheck(minDelayMs - elapsed);
     } else {
-      clearMinimizeSchedule();
+      clearHibernateSchedule();
     }
   } else {
     timers.minimizedSince = null;
-    clearMinimizeSchedule();
+    if (!probe.allHidden || pState.isProfileHibernated) {
+      timers.hiddenSince = null;
+      clearHibernateSchedule();
+    }
   }
 
   // Respect brief manual-hibernate grace window so closing the popup doesn't immediately undo
@@ -771,13 +824,12 @@ async function runPeriodicCheck() {
 
   // 2. Active visible profile Space
   if (probe.visibleTabIds.length > 0) {
-    timers.profileLastVisibleAt = now;
     timers.manualHibernateGraceUntil = 0;
     for (const id of probe.visibleTabIds) {
       timers.tabLastSeen[String(id)] = now;
     }
 
-    if (pState.isProfileHibernated || pState.pausedExtensionIds.length > 0) {
+    if (probe.hasForegroundTab && (pState.isProfileHibernated || pState.pausedExtensionIds.length > 0)) {
       await restorePausedExtensions();
     }
 
@@ -830,22 +882,28 @@ async function runPeriodicCheck() {
   }
 
   if (!probe.allHidden) {
-    timers.profileLastVisibleAt = now;
     await saveRuntimeTimers(timers);
     await updateBadge();
     return;
   }
 
-  // 3. Profile Space is hidden (user switched to another Space via Alt+1/2/3 or window covered/minimized)
-  const allTabs = await chrome.tabs.query({});
-  await saveRuntimeTimers(timers);
-
-  if (!pState.isProfileHibernated && now - timers.profileLastVisibleAt >= thresholdMs) {
-    await hibernateWholeProfile('inactive-profile-timer');
+  // 3. Give quick profile switches time to settle.
+  if (!pState.isProfileHibernated && !probe.allMinimized) {
+    timers.hiddenSince ??= now;
+    await saveRuntimeTimers(timers);
+    const remaining = settings.profileSwitchDelaySeconds * 1000 - (now - timers.hiddenSince);
+    if (remaining > 0) {
+      scheduleHibernateCheck(remaining);
+    } else {
+      await hibernateWholeProfile('profile-hidden');
+    }
     return;
   }
 
+  await saveRuntimeTimers(timers);
+
   if (pState.isProfileHibernated) {
+    const allTabs = await chrome.tabs.query({});
     for (const tab of allTabs) {
       await sleepSingleTab(tab, settings, true);
     }
@@ -897,10 +955,12 @@ chrome.management.onUninstalled.addListener((id) => {
 function forgetPausedExtension(id, checkEnabled = false) {
   enqueue(async () => {
     const state = await getPersistentState();
-    if (state.pausedExtensionIds.includes(id) &&
-        (!checkEnabled || (await chrome.management.get(id).catch(() => null))?.enabled)) {
-      await chrome.storage.local.set({ pausedExtensionIds: state.pausedExtensionIds.filter((paused) => paused !== id) });
+    if (!state.pausedExtensionIds.includes(id)) return;
+    if (checkEnabled) {
+      await traceExtensionSleep('tracked-extension-enabled', { asleep: state.isProfileHibernated });
+      if (!(await chrome.management.get(id).catch(() => null))?.enabled) return;
     }
+    await chrome.storage.local.set({ pausedExtensionIds: state.pausedExtensionIds.filter((paused) => paused !== id) });
   });
 }
 
@@ -927,7 +987,7 @@ chrome.runtime.onStartup.addListener(() => {
 ensureAlarm();
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME || alarm.name === MINIMIZE_ALARM_NAME) {
+  if (alarm.name === ALARM_NAME || alarm.name === HIBERNATE_ALARM_NAME) {
     enqueue(runPeriodicCheck);
   }
 });
@@ -936,7 +996,8 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
   enqueue(async () => {
     startupTabsAwaitingUrl.delete(activeInfo.tabId);
     const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
-    if (isParkedUrl(tab?.url) && await waitForTabResponse(notifyParkedTab(tab, true))) return;
+    if (isParkedUrl(tab?.url) && await waitForTabResponse(notifyParkedTab(tab))) return;
+    if (!await isForegroundProfileTab(tab)) return;
     await wakeProfile(activeInfo.tabId);
     await recoverDiscardedTabIfBlank(activeInfo.tabId);
   });
@@ -959,7 +1020,7 @@ chrome.tabs.onCreated.addListener((tab) => {
       const pState = await getPersistentState();
       if (pState.isProfileHibernated || pState.pausedExtensionIds.length > 0) {
         // Verify visibility before waking so background-created tabs in hidden Spaces don't wake the profile
-        if (isWebUrl(tab.url) && await checkTabDomVisibility(tab.id) === true) {
+        if (await isForegroundProfileTab(tab)) {
           await wakeProfile(tab.id);
         } else {
           await updateBadge();
@@ -1003,7 +1064,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
       if (tab.active && isWebUrl(tab.url) && Date.now() >= timers.manualHibernateGraceUntil) {
         const state = await getPersistentState();
         if ((state.isProfileHibernated || state.pausedExtensionIds.length > 0) &&
-            await checkTabDomVisibility(tabId) === true) {
+            await isForegroundProfileTab(tab)) {
           await wakeProfile(tabId);
         }
       }
@@ -1037,13 +1098,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!topFrame || !isWebUrl(sender.url)) return false;
     enqueue(async () => {
       const tab = await chrome.tabs.get(sender.tab.id);
-      if (tab.active && tab.url === sender.url && await checkTabDomVisibility(tab.id) === true &&
+      if (tab.url === sender.url && await isForegroundProfileTab(tab) &&
           Date.now() >= (await getRuntimeTimers()).manualHibernateGraceUntil) {
         await wakeProfile(tab.id);
       }
       sendResponse({ ok: true });
     });
     return true;
+  }
+
+  if (msg.type === 'TAB_HIDDEN') {
+    if (!topFrame || !isWebUrl(sender.url)) return false;
+    enqueue(async () => {
+      const tab = await chrome.tabs.get(sender.tab.id).catch(() => null);
+      if (tab?.active && tab.url === sender.url) await runPeriodicCheck();
+    });
+    return false;
   }
 
   if (msg.type === 'GET_PARKED_PAGE') {
@@ -1060,6 +1130,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'WAKE_PROFILE') {
     if (!popup && !parked) return false;
     enqueue(async () => {
+      if (parked && msg.openPage !== true) {
+        const tab = await chrome.tabs.get(sender.tab.id).catch(() => null);
+        const win = tab?.active && tab.url === sender.url
+          ? await chrome.windows.get(tab.windowId).catch(() => null)
+          : null;
+        if (!win?.focused || win.state === 'minimized') {
+          sendResponse({ ok: true, waitingForFocus: true });
+          return;
+        }
+      }
+      await traceExtensionSleep('wake-message', {
+        source: popup ? 'popup' : msg.openPage === true ? 'parked-manual' : 'parked-visibility'
+      });
       const restoration = await wakeProfile(sender.tab?.id);
       const settings = await getSettings();
       let url;
@@ -1087,7 +1170,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (ready === false) throw new Error('Extension storage unavailable');
       const settings = await getSettings();
       const pState = await getPersistentState();
-      const timers = await getRuntimeTimers();
       const tabs = await chrome.tabs.query({});
       const allExts = await chrome.management.getAll();
       const activeUrl = tabs.find((tab) => tab.id === msg.activeTabId)?.url;
@@ -1106,7 +1188,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           pausedExtensionIds: pState.pausedExtensionIds,
           hibernatedAt: pState.hibernatedAt,
           lastHibernateReason: pState.lastHibernateReason,
-          profileLastVisibleAt: timers.profileLastVisibleAt,
           totalTabs: tabs.length,
           sleepingTabs,
           awakeTabs: tabs.length - sleepingTabs,

@@ -22,10 +22,12 @@ document.addEventListener('reset', (event) => {
   }, 0);
 }, true);
 
-function notifyIfVisible(event) {
-  if (event.isTrusted && document.visibilityState === 'visible') {
+function notifyProfileVisibility(event) {
+  if (event.isTrusted) {
+    const type = document.visibilityState === 'visible' ? 'TAB_VISIBLE' : 'TAB_HIDDEN';
+    if (type === 'TAB_HIDDEN' && event.type !== 'visibilitychange') return;
     try {
-      chrome.runtime.sendMessage({ type: 'TAB_VISIBLE' }, () => {
+      chrome.runtime.sendMessage({ type }, () => {
         void chrome.runtime.lastError;
       });
     } catch (_) {
@@ -35,6 +37,6 @@ function notifyIfVisible(event) {
 }
 
 if (window === window.top) {
-  document.addEventListener('visibilitychange', notifyIfVisible, { passive: true });
-  window.addEventListener('focus', notifyIfVisible, { passive: true });
+  document.addEventListener('visibilitychange', notifyProfileVisibility, { passive: true });
+  window.addEventListener('focus', notifyProfileVisibility, { passive: true });
 }

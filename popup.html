@@ -699,6 +699,16 @@
     <div class="divider"></div>
 
     <div class="setting-row">
+      <label for="profileSwitchDelaySelect" class="setting-label">Wait after switching profiles</label>
+      <select id="profileSwitchDelaySelect" class="delay-select">
+        <option value="10">10 sec</option>
+        <option value="30" selected>30 sec</option>
+        <option value="60">1 min</option>
+        <option value="300">5 min</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
       <div class="setting-text">
         <label for="minimizeToggle" class="setting-label">Sleep when Dia is minimized</label>
         <span class="setting-hint">Only your active Alt+1/2/3 profile wakes on restore</span>
