@@ -371,12 +371,6 @@
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
     }
 
-    .divider {
-      height: 1px;
-      background: var(--border-subtle);
-      margin: 10px 0;
-    }
-
     .setting-row {
       display: flex;
       align-items: center;
@@ -480,6 +474,9 @@
       border: 1px solid var(--border-subtle);
       border-radius: 13px;
       padding: 9px 13px;
+    }
+    details.drawer + details.drawer {
+      margin-top: 9px;
     }
     details.drawer > summary {
       list-style: none;
@@ -696,62 +693,54 @@
              aria-describedby="inactiveTabLimitHint" />
     </div>
 
-    <div class="divider"></div>
-
-    <div class="setting-row">
-      <label for="profileSwitchDelaySelect" class="setting-label">Wait after switching profiles</label>
-      <select id="profileSwitchDelaySelect" class="delay-select">
-        <option value="10">10 sec</option>
-        <option value="30" selected>30 sec</option>
-        <option value="60">1 min</option>
-        <option value="300">5 min</option>
-      </select>
-    </div>
-
-    <div class="setting-row">
-      <div class="setting-text">
-        <label for="minimizeToggle" class="setting-label">Sleep when Dia is minimized</label>
-        <span class="setting-hint">Only your active Alt+1/2/3 profile wakes on restore</span>
-      </div>
-      <label class="switch">
-        <input id="minimizeToggle" type="checkbox" />
-        <span class="slider"></span>
-      </label>
-    </div>
-    <div id="minimizeExtraRow" class="minimize-extra">
-      <label for="minimizeDelaySelect">Wait before sleeping</label>
-      <select id="minimizeDelaySelect" class="delay-select">
-        <option value="10">10 sec</option>
-        <option value="30">30 sec</option>
-        <option value="60">1 min</option>
-        <option value="300">5 min</option>
-      </select>
-    </div>
-    <div class="setting-row">
-      <div class="setting-text">
-        <label for="discardOnStartupToggle" class="setting-label">Sleep background tabs at startup</label>
-        <span class="setting-hint">Restored tabs wake when you select them</span>
-      </div>
-      <label class="switch">
-        <input id="discardOnStartupToggle" type="checkbox" />
-        <span class="slider"></span>
-      </label>
-    </div>
   </section>
 
   <details class="drawer">
     <summary>
-      <span>Profile &amp; tab rules (Alt+1 / 2 / 3)</span>
+      <span>Profiles &amp; startup</span>
       <span class="chevron">&#9662;</span>
     </summary>
     <div class="drawer-body">
       <div class="setting-row">
         <div class="setting-text">
-          <label for="pauseExtsToggle" class="setting-label">Pause selected extensions in hidden profiles</label>
-          <span class="setting-hint">Choose which extensions can pause below</span>
+          <label for="profileSwitchDelaySelect" class="setting-label">Wait after switching profiles</label>
+          <span id="profileSwitchDelayHint" class="setting-hint">Sleeps tabs and pauses selected extensions in the profile you leave.</span>
+        </div>
+        <select id="profileSwitchDelaySelect" class="delay-select" aria-describedby="profileSwitchDelayHint">
+          <option value="10">10 sec</option>
+          <option value="30" selected>30 sec</option>
+          <option value="60">1 min</option>
+          <option value="300">5 min</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="minimizeToggle" class="setting-label">Sleep when Dia is minimized</label>
+          <span class="setting-hint">Only your active profile wakes when you restore Dia</span>
         </div>
         <label class="switch">
-          <input id="pauseExtsToggle" type="checkbox" />
+          <input id="minimizeToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div id="minimizeExtraRow" class="minimize-extra">
+        <label for="minimizeDelaySelect">Wait after minimizing</label>
+        <select id="minimizeDelaySelect" class="delay-select">
+          <option value="10">10 sec</option>
+          <option value="30">30 sec</option>
+          <option value="60">1 min</option>
+          <option value="300">5 min</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="discardOnStartupToggle" class="setting-label">Sleep background tabs at startup</label>
+          <span class="setting-hint">Restored tabs wake when you select them</span>
+        </div>
+        <label class="switch">
+          <input id="discardOnStartupToggle" type="checkbox" />
           <span class="slider"></span>
         </label>
       </div>
@@ -789,36 +778,15 @@
         </label>
       </div>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <label for="dimTabsToggle" class="setting-label">Dim sleeping tab icons</label>
-        </div>
-        <label class="switch">
-          <input id="dimTabsToggle" type="checkbox" />
-          <span class="slider"></span>
-        </label>
-      </div>
+    </div>
+  </details>
 
-      <div class="setting-row">
-        <div class="setting-text">
-          <label for="markTabsToggle" class="setting-label">Mark sleeping tab titles</label>
-        </div>
-        <label class="switch">
-          <input id="markTabsToggle" type="checkbox" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-text">
-          <label for="sleepingTabMarkInput" class="setting-label">Title mark</label>
-          <span class="setting-hint">One character or emoji</span>
-        </div>
-        <input id="sleepingTabMarkInput" class="sleeping-mark-input" type="text"
-               placeholder="&#9790;" maxlength="32" autocomplete="off" spellcheck="false" />
-      </div>
-
-      <div class="sub-heading">Keep tabs awake</div>
+  <details class="drawer">
+    <summary>
+      <span>Keep tabs awake</span>
+      <span class="chevron">&#9662;</span>
+    </summary>
+    <div class="drawer-body">
       <div class="setting-row">
         <div class="setting-text">
           <label for="pinnedToggle" class="setting-label">Pinned tabs</label>
@@ -831,7 +799,7 @@
 
       <div class="setting-row">
         <div class="setting-text">
-          <label for="audibleToggle" class="setting-label">Keep tabs playing audio awake</label>
+          <label for="audibleToggle" class="setting-label">Tabs playing audio</label>
         </div>
         <label class="switch">
           <input id="audibleToggle" type="checkbox" />
@@ -871,7 +839,22 @@
 
       <div class="sub-heading">Sites kept always awake</div>
       <div id="domainChipList" class="chip-list"></div>
+    </div>
+  </details>
 
+  <details class="drawer">
+    <summary>
+      <span>Extensions</span>
+      <span class="chevron">&#9662;</span>
+    </summary>
+    <div class="drawer-body">
+      <div class="setting-row">
+        <label for="pauseExtsToggle" class="setting-label">Pause selected extensions in hidden profiles</label>
+        <label class="switch">
+          <input id="pauseExtsToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
       <div class="sub-heading ext-heading">
         <span>Extensions allowed to pause</span>
         <div class="ext-actions">
@@ -884,6 +867,39 @@
         <span class="setting-label">Auto-add newly installed extensions</span>
         <input id="autoAddNewExtensionsCheckbox" class="ext-cb" type="checkbox" />
       </label>
+    </div>
+  </details>
+
+  <details class="drawer">
+    <summary>
+      <span>Sleeping tab appearance</span>
+      <span class="chevron">&#9662;</span>
+    </summary>
+    <div class="drawer-body">
+      <div class="setting-row">
+        <label for="dimTabsToggle" class="setting-label">Dim sleeping tab icons</label>
+        <label class="switch">
+          <input id="dimTabsToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <label for="markTabsToggle" class="setting-label">Mark sleeping tab titles</label>
+        <label class="switch">
+          <input id="markTabsToggle" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <label for="sleepingTabMarkInput" class="setting-label">Title mark</label>
+          <span class="setting-hint">One character or emoji</span>
+        </div>
+        <input id="sleepingTabMarkInput" class="sleeping-mark-input" type="text"
+               placeholder="&#9790;" maxlength="32" autocomplete="off" spellcheck="false" />
+      </div>
     </div>
   </details>
 
